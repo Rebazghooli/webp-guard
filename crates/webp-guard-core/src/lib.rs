@@ -1,6 +1,8 @@
 pub mod config;
 pub mod icon;
 pub mod logger;
+#[cfg(feature = "win")]
+pub mod win_integration;
 
 pub const APP_NAME: &str = "WebPGuard";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
