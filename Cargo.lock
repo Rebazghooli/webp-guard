@@ -2003,6 +2003,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "webp-guard-setup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "webp-guard-core",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
