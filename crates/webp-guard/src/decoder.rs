@@ -12,8 +12,9 @@ use tiff::ColorType as TiffColorType;
 use windows::core::{PROPVARIANT, PCWSTR};
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode,
-    IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
+    CLSID_WICImagingFactory, GUID_ContainerFormatIco, GUID_ContainerFormatTiff,
+    GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory,
+    IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
@@ -69,19 +70,43 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
     match decode_raster_bytes(path, &bytes) {
         RasterOutcome::Decoded(decoded) => Ok(decoded),
         RasterOutcome::MultiFrameFailed(err) => Err(err),
-        RasterOutcome::TryWic(primary_err) => match decode_via_wic(path) {
-            Ok(frame) => Ok(DecodedImage::Static(frame)),
-            Err(wic_err) => Err(anyhow::anyhow!(
-                "failed to decode {} (primary: {primary_err:#}; WIC fallback: {wic_err:#})",
-                path.display()
-            )),
-        },
+        RasterOutcome::TryWic(primary_err) => {
+            decode_via_wic_decoded(path, Some(&bytes)).map_err(|wic_err| {
+                anyhow::anyhow!(
+                    "failed to decode {} (primary: {primary_err:#}; WIC fallback: {wic_err:#})",
+                    path.display()
+                )
+            })
+        }
+        RasterOutcome::TryWicMultiPage(primary_err) => {
+            match decode_via_wic_decoded(path, Some(&bytes)) {
+                Ok(DecodedImage::MultiPage(pages)) if pages.len() > 1 => {
+                    Ok(DecodedImage::MultiPage(pages))
+                }
+                Ok(other) => {
+                    let count = match &other {
+                        DecodedImage::Static(_) => 1,
+                        DecodedImage::Animated { frames, .. } => frames.len(),
+                        DecodedImage::MultiPage(pages) => pages.len(),
+                    };
+                    Err(anyhow::anyhow!(
+                        "failed to decode multi-page {} (primary: {primary_err:#}; WIC fallback only decoded {count} frame(s))",
+                        path.display()
+                    ))
+                }
+                Err(wic_err) => Err(anyhow::anyhow!(
+                    "failed to decode {} (primary: {primary_err:#}; WIC fallback: {wic_err:#})",
+                    path.display()
+                )),
+            }
+        }
     }
 }
 
 enum RasterOutcome {
     Decoded(DecodedImage),
     TryWic(anyhow::Error),
+    TryWicMultiPage(anyhow::Error),
     MultiFrameFailed(anyhow::Error),
 }
 
@@ -99,19 +124,57 @@ pub fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
     }
 }
 
-/// Decodes a non-WebP image file using Windows Imaging Component (WIC).
+/// Decodes a non-WebP static image file using Windows Imaging Component (WIC).
+/// Multi-page TIFFs and multi-frame containers are rejected here to prevent silent page/frame loss.
+#[cfg(test)]
 pub fn decode_via_wic(path: &Path) -> anyhow::Result<StaticFrame> {
-    ensure_not_webp(path, None)?;
+    match decode_via_wic_decoded(path, None)? {
+        DecodedImage::Static(frame) => Ok(frame),
+        DecodedImage::MultiPage(pages) => anyhow::bail!(
+            "WIC decoded {} pages for {}; expected single static image",
+            pages.len(),
+            path.display()
+        ),
+        DecodedImage::Animated { frames, .. } => anyhow::bail!(
+            "WIC decoded {} frames for {}; expected single static image",
+            frames.len(),
+            path.display()
+        ),
+    }
+}
 
-    let mut header = [0u8; 12];
-    if let Ok(mut file) = std::fs::File::open(path) {
-        if file.read_exact(&mut header).is_ok() {
-            ensure_not_webp(path, Some(&header))?;
+fn decode_via_wic_decoded(
+    path: &Path,
+    bytes_hint: Option<&[u8]>,
+) -> anyhow::Result<DecodedImage> {
+    ensure_not_webp(path, bytes_hint)?;
+
+    let owned_bytes;
+    let file_bytes: &[u8] = match bytes_hint {
+        Some(bytes) => bytes,
+        None => {
+            owned_bytes = std::fs::read(path)
+                .with_context(|| format!("failed to read {} for WIC fallback", path.display()))?;
+            ensure_not_webp(path, Some(&owned_bytes))?;
+            &owned_bytes
         }
+    };
+
+    if png_has_actl_chunk(file_bytes) {
+        anyhow::bail!(
+            "refusing WIC fallback for animated PNG (APNG) to prevent frame loss: {}",
+            path.display()
+        );
+    }
+    if gif_has_multiple_frames(file_bytes) {
+        anyhow::bail!(
+            "refusing WIC fallback for multi-frame GIF to prevent frame loss: {}",
+            path.display()
+        );
     }
 
     let _com = ComGuard::init_multithreaded()?;
-    decode_via_wic_in_apartment(path)
+    decode_via_wic_in_apartment(path, file_bytes)
 }
 
 fn ensure_not_webp(path: &Path, bytes: Option<&[u8]>) -> anyhow::Result<()> {
@@ -212,6 +275,134 @@ fn read_exif_orientation(bytes: &[u8]) -> u16 {
         .unwrap_or(1)
 }
 
+fn png_has_actl_chunk(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return false;
+    }
+    let mut pos = 8usize;
+    while let Some(header) = bytes.get(pos..pos + 12) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let chunk_type = &header[4..8];
+        if chunk_type == b"acTL" {
+            return true;
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            break;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(len)) else {
+            break;
+        };
+        if next > bytes.len() {
+            break;
+        }
+        pos = next;
+    }
+    false
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *bytes.get(pos)? as usize;
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+}
+
+fn gif_has_multiple_frames(bytes: &[u8]) -> bool {
+    if bytes.len() < 13 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+        return false;
+    }
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_size = 3usize * (1usize << ((packed & 0x07) + 1));
+        let Some(next) = pos.checked_add(gct_size) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+
+    let mut image_count = 0usize;
+    let mut has_anim_ext = false;
+    while let Some(&introducer) = bytes.get(pos) {
+        pos += 1;
+        match introducer {
+            0x3B => break,
+            0x21 => {
+                let Some(&label) = bytes.get(pos) else {
+                    return has_anim_ext || image_count > 1;
+                };
+                pos += 1;
+                if label == 0xFF
+                    && bytes
+                        .get(pos..)
+                        .and_then(|rest| rest.get(..12))
+                        .is_some_and(|b| {
+                            b[0] == 11
+                                && (&b[1..12] == b"NETSCAPE2.0" || &b[1..12] == b"ANIMEXTS1.0")
+                        })
+                {
+                    has_anim_ext = true;
+                }
+                match skip_gif_sub_blocks(bytes, pos) {
+                    Some(next) => pos = next,
+                    None => return has_anim_ext || image_count > 1,
+                }
+            }
+            0x2C => {
+                image_count += 1;
+                if image_count > 1 {
+                    return true;
+                }
+                let Some(desc) = bytes.get(pos..).and_then(|rest| rest.get(..9)) else {
+                    return has_anim_ext;
+                };
+                let img_packed = desc[8];
+                pos += 9;
+                if (img_packed & 0x80) != 0 {
+                    let lct_size = 3usize * (1usize << ((img_packed & 0x07) + 1));
+                    let Some(next) = pos.checked_add(lct_size) else {
+                        return has_anim_ext;
+                    };
+                    if next > bytes.len() {
+                        return has_anim_ext;
+                    }
+                    pos = next;
+                }
+                if pos >= bytes.len() {
+                    return has_anim_ext;
+                }
+                pos += 1;
+                match skip_gif_sub_blocks(bytes, pos) {
+                    Some(next) => pos = next,
+                    None => return has_anim_ext,
+                }
+            }
+            _ => return has_anim_ext || image_count >= 1,
+        }
+    }
+    image_count > 1 || has_anim_ext
+}
+
+fn is_tiff_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && (matches!(&bytes[..4], b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+"))
+}
+
+fn is_ico_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00]
+}
+
 fn decode_raster_bytes(path: &Path, bytes: &[u8]) -> RasterOutcome {
     let reader = match ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
         Ok(reader) => reader,
@@ -231,35 +422,65 @@ fn decode_raster_bytes(path: &Path, bytes: &[u8]) -> RasterOutcome {
     let orientation = read_exif_orientation(bytes);
 
     match format {
-        ImageFormat::Gif => match image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
-            Ok(decoder) => frames_to_decoded(decoder.into_frames(), orientation),
-            Err(err) => RasterOutcome::TryWic(anyhow::Error::new(err).context("GIF decode failed")),
-        },
+        ImageFormat::Gif => {
+            let is_multi_gif = gif_has_multiple_frames(bytes);
+            match image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+                Ok(decoder) => {
+                    frames_to_decoded(decoder.into_frames(), orientation, !is_multi_gif)
+                }
+                Err(err) => {
+                    let wrapped = anyhow::Error::new(err).context("GIF decode failed");
+                    if is_multi_gif {
+                        RasterOutcome::MultiFrameFailed(wrapped)
+                    } else {
+                        RasterOutcome::TryWic(wrapped)
+                    }
+                }
+            }
+        }
         ImageFormat::Png => {
+            let has_actl = png_has_actl_chunk(bytes);
             let png = match image::codecs::png::PngDecoder::new(Cursor::new(bytes)) {
                 Ok(png) => png,
                 Err(err) => {
-                    return RasterOutcome::TryWic(anyhow::Error::new(err).context("PNG decode failed"))
+                    let wrapped = anyhow::Error::new(err).context("PNG decode failed");
+                    return if has_actl {
+                        RasterOutcome::MultiFrameFailed(wrapped)
+                    } else {
+                        RasterOutcome::TryWic(wrapped)
+                    };
                 }
             };
             match png.is_apng() {
                 Ok(true) => match png.apng() {
-                    Ok(apng) => frames_to_decoded(apng.into_frames(), orientation),
-                    Err(err) => {
-                        RasterOutcome::TryWic(anyhow::Error::new(err).context("APNG decode failed"))
-                    }
-                },
-                Ok(false) => match DynamicImage::from_decoder(png) {
-                    Ok(img) => RasterOutcome::Decoded(DecodedImage::Static(dynamic_to_static_frame(
-                        apply_orientation(img, orientation),
-                    ))),
-                    Err(err) => RasterOutcome::TryWic(
-                        anyhow::Error::new(err).context("PNG image decode failed"),
+                    Ok(apng) => frames_to_decoded(apng.into_frames(), orientation, false),
+                    Err(err) => RasterOutcome::MultiFrameFailed(
+                        anyhow::Error::new(err).context("APNG decode failed"),
                     ),
                 },
-                Err(err) => RasterOutcome::TryWic(
-                    anyhow::Error::new(err).context("failed to inspect APNG metadata"),
-                ),
+                Ok(false) => {
+                    if has_actl {
+                        return RasterOutcome::MultiFrameFailed(anyhow::anyhow!(
+                            "PNG contains acTL chunk but failed APNG decode"
+                        ));
+                    }
+                    match DynamicImage::from_decoder(png) {
+                        Ok(img) => RasterOutcome::Decoded(DecodedImage::Static(
+                            dynamic_to_static_frame(apply_orientation(img, orientation)),
+                        )),
+                        Err(err) => RasterOutcome::TryWic(
+                            anyhow::Error::new(err).context("PNG image decode failed"),
+                        ),
+                    }
+                }
+                Err(err) => {
+                    let wrapped = anyhow::Error::new(err).context("failed to inspect APNG metadata");
+                    if has_actl {
+                        RasterOutcome::MultiFrameFailed(wrapped)
+                    } else {
+                        RasterOutcome::TryWic(wrapped)
+                    }
+                }
             }
         }
         ImageFormat::Tiff => decode_tiff_pages(bytes),
@@ -284,14 +505,18 @@ fn frame_delay_ms(delay: image::Delay) -> u32 {
     }
 }
 
-fn frames_to_decoded(frames_iter: image::Frames<'_>, orientation: u16) -> RasterOutcome {
+fn frames_to_decoded(
+    frames_iter: image::Frames<'_>,
+    orientation: u16,
+    allow_wic_on_first_frame_err: bool,
+) -> RasterOutcome {
     let mut frames = Vec::new();
     for frame_res in frames_iter {
         let frame = match frame_res {
             Ok(frame) => frame,
             Err(err) => {
                 let err = anyhow::Error::new(err).context("failed to decode animation frame");
-                return if frames.is_empty() {
+                return if frames.is_empty() && allow_wic_on_first_frame_err {
                     RasterOutcome::TryWic(err)
                 } else {
                     RasterOutcome::MultiFrameFailed(err)
@@ -315,7 +540,12 @@ fn frames_to_decoded(frames_iter: image::Frames<'_>, orientation: u16) -> Raster
     }
 
     if frames.is_empty() {
-        return RasterOutcome::TryWic(anyhow::anyhow!("animated image contained zero frames"));
+        let err = anyhow::anyhow!("animated image contained zero frames");
+        return if allow_wic_on_first_frame_err {
+            RasterOutcome::TryWic(err)
+        } else {
+            RasterOutcome::MultiFrameFailed(err)
+        };
     }
     if frames.len() == 1 {
         let only = frames.into_iter().next().unwrap();
@@ -346,20 +576,26 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
     };
     let mut pages = Vec::new();
 
-    let wrap_err = |pages: &[StaticFrame], err: anyhow::Error| -> RasterOutcome {
+    let wrap_err = |pages: &[StaticFrame], has_more: bool, err: anyhow::Error| -> RasterOutcome {
         if pages.is_empty() {
-            RasterOutcome::TryWic(err)
+            if has_more {
+                RasterOutcome::TryWicMultiPage(err)
+            } else {
+                RasterOutcome::TryWic(err)
+            }
         } else {
             RasterOutcome::MultiFrameFailed(err)
         }
     };
 
     loop {
+        let has_more = decoder.more_images();
         let (width, height) = match decoder.dimensions() {
             Ok(dims) => dims,
             Err(err) => {
                 return wrap_err(
                     &pages,
+                    has_more,
                     anyhow::Error::new(err).context("failed to read TIFF page dimensions"),
                 )
             }
@@ -369,6 +605,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
             Err(err) => {
                 return wrap_err(
                     &pages,
+                    has_more,
                     anyhow::Error::new(err).context("failed to read TIFF page color type"),
                 )
             }
@@ -379,6 +616,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
                 Err(err) => {
                     return wrap_err(
                         &pages,
+                        has_more,
                         anyhow::Error::new(err).context("invalid TIFF PlanarConfiguration tag"),
                     )
                 }
@@ -387,6 +625,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
             Err(err) => {
                 return wrap_err(
                     &pages,
+                    has_more,
                     anyhow::Error::new(err).context("failed to read TIFF PlanarConfiguration tag"),
                 )
             }
@@ -394,6 +633,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
         if planar_config > 1 {
             return wrap_err(
                 &pages,
+                has_more,
                 anyhow::anyhow!("unsupported TIFF PlanarConfiguration = {planar_config}"),
             );
         }
@@ -412,6 +652,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
             Err(err) => {
                 return wrap_err(
                     &pages,
+                    has_more,
                     anyhow::Error::new(err).context("failed to decode TIFF page pixels"),
                 )
             }
@@ -425,7 +666,7 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
             result,
         ) {
             Ok(img) => img,
-            Err(err) => return wrap_err(&pages, err),
+            Err(err) => return wrap_err(&pages, has_more, err),
         };
         let oriented = apply_orientation(dynamic, orientation);
         pages.push(dynamic_to_static_frame(oriented));
@@ -689,6 +930,7 @@ fn read_wic_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
         "System.Photo.Orientation",
         "/app1/ifd/{ushort=274}",
         "/ifd/{ushort=274}",
+        "/{ushort=274}",
     ];
     for query in QUERIES {
         let query_w = to_wide_null(query);
@@ -705,35 +947,19 @@ fn read_wic_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     1
 }
 
-fn decode_via_wic_in_apartment(path: &Path) -> anyhow::Result<StaticFrame> {
-    // SAFETY: COM is initialized on this thread by `ComGuard`.
-    let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .context("failed to create WICImagingFactory")?;
-
-    let path_w = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `path_w` is NUL-terminated UTF-16 and `factory` is a valid COM object.
-    let decoder = unsafe {
-        factory.CreateDecoderFromFilename(
-            PCWSTR(path_w.as_ptr()),
-            None,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad,
-        )
-    }
-    .with_context(|| format!("WIC failed to open {}", path.display()))?;
-
-    // SAFETY: `decoder` is initialized for `path`.
-    let frame = unsafe { decoder.GetFrame(0) }.context("WIC GetFrame(0) failed")?;
-    let orientation = read_wic_orientation(&frame);
+fn decode_wic_frame(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> anyhow::Result<StaticFrame> {
+    let orientation = read_wic_orientation(frame);
 
     // SAFETY: `factory` creates a fresh format converter.
     let converter =
         unsafe { factory.CreateFormatConverter() }.context("WIC CreateFormatConverter failed")?;
-    // SAFETY: Converts frame 0 to packed 32bpp BGRA without dithering or palette.
+    // SAFETY: Converts `frame` to packed 32bpp BGRA without dithering or palette.
     unsafe {
         converter.Initialize(
-            &frame,
+            frame,
             &GUID_WICPixelFormat32bppBGRA,
             WICBitmapDitherTypeNone,
             None::<&IWICPalette>,
@@ -776,6 +1002,86 @@ fn decode_via_wic_in_apartment(path: &Path) -> anyhow::Result<StaticFrame> {
     } else {
         Ok(rgba_buffer_to_static_frame(width, height, bgra))
     }
+}
+
+fn decode_via_wic_in_apartment(path: &Path, header: &[u8]) -> anyhow::Result<DecodedImage> {
+    // SAFETY: COM is initialized on this thread by `ComGuard`.
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .context("failed to create WICImagingFactory")?;
+
+    let path_w = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `path_w` is NUL-terminated UTF-16 and `factory` is a valid COM object.
+    let decoder: IWICBitmapDecoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(path_w.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }
+    .with_context(|| format!("WIC failed to open {}", path.display()))?;
+
+    // SAFETY: `decoder` is initialized for `path`.
+    let frame_count = unsafe { decoder.GetFrameCount() }.context("WIC GetFrameCount failed")?;
+    anyhow::ensure!(frame_count > 0, "WIC reported zero frames");
+
+    if frame_count == 1 {
+        // SAFETY: `frame_count == 1`, so frame 0 exists.
+        let frame = unsafe { decoder.GetFrame(0) }.context("WIC GetFrame(0) failed")?;
+        return decode_wic_frame(&factory, &frame).map(DecodedImage::Static);
+    }
+
+    // SAFETY: `decoder` is a valid initialized WIC decoder.
+    let container_format = unsafe { decoder.GetContainerFormat() }.ok();
+    let is_tiff = container_format == Some(GUID_ContainerFormatTiff)
+        || (container_format.is_none() && is_tiff_header(header));
+    let is_ico = container_format == Some(GUID_ContainerFormatIco)
+        || (container_format.is_none() && is_ico_header(header));
+
+    if is_tiff {
+        let mut pages = Vec::with_capacity(frame_count as usize);
+        for idx in 0..frame_count {
+            // SAFETY: `idx < frame_count`.
+            let frame = unsafe { decoder.GetFrame(idx) }
+                .with_context(|| format!("WIC GetFrame({idx}) failed on multi-page TIFF"))?;
+            let page = decode_wic_frame(&factory, &frame).with_context(|| {
+                format!(
+                    "failed to decode TIFF page {}/{} via WIC",
+                    idx + 1,
+                    frame_count
+                )
+            })?;
+            pages.push(page);
+        }
+        return Ok(DecodedImage::MultiPage(pages));
+    }
+
+    if is_ico {
+        let mut best_frame: Option<IWICBitmapFrameDecode> = None;
+        let mut best_area = 0u64;
+        for idx in 0..frame_count {
+            // SAFETY: `idx < frame_count`.
+            let frame = unsafe { decoder.GetFrame(idx) }
+                .with_context(|| format!("WIC GetFrame({idx}) failed on ICO"))?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            // SAFETY: `w` and `h` are valid out-pointers.
+            unsafe { frame.GetSize(&mut w, &mut h) }
+                .with_context(|| format!("WIC GetSize failed on ICO frame {idx}"))?;
+            let area = u64::from(w).saturating_mul(u64::from(h));
+            if best_frame.is_none() || area > best_area {
+                best_area = area;
+                best_frame = Some(frame);
+            }
+        }
+        let chosen = best_frame.context("WIC ICO container had no selectable frame")?;
+        return decode_wic_frame(&factory, &chosen).map(DecodedImage::Static);
+    }
+
+    anyhow::bail!(
+        "multi-frame WIC container ({frame_count} frames) refused to prevent frame loss"
+    )
 }
 
 #[cfg(test)]
@@ -1342,6 +1648,7 @@ mod tests {
                 match other {
                     RasterOutcome::Decoded(_) => "Decoded",
                     RasterOutcome::TryWic(_) => "TryWic",
+                    RasterOutcome::TryWicMultiPage(_) => "TryWicMultiPage",
                     RasterOutcome::MultiFrameFailed(_) => "MultiFrameFailed",
                 }
             ),
@@ -1508,5 +1815,313 @@ mod tests {
             }
             other => panic!("expected Static TGA, got {other:?}"),
         }
+    }
+
+    fn write_palette_tiff_page(
+        tiff: &mut tiff::encoder::TiffEncoder<&mut Cursor<Vec<u8>>>,
+        width: u32,
+        height: u32,
+        index_value: u8,
+    ) {
+        let mut color_map = vec![0u16; 256 * 3];
+        // Index 1 = pure red, index 2 = pure blue
+        color_map[1] = 65535;
+        color_map[512 + 2] = 65535;
+
+        let pixels = vec![index_value; (width * height) as usize];
+        let mut d = tiff.image_directory().unwrap();
+        let offset = u32::try_from(d.write_data(&pixels[..]).unwrap()).unwrap();
+        let byte_count = u32::try_from(pixels.len()).unwrap();
+
+        d.write_tag(TiffTag::ImageWidth, width).unwrap();
+        d.write_tag(TiffTag::ImageLength, height).unwrap();
+        d.write_tag(TiffTag::BitsPerSample, &[8u16][..]).unwrap();
+        d.write_tag(TiffTag::SamplesPerPixel, 1u16).unwrap();
+        d.write_tag(TiffTag::SampleFormat, &[1u16][..]).unwrap();
+        d.write_tag(TiffTag::PhotometricInterpretation, 3u16)
+            .unwrap();
+        d.write_tag(TiffTag::Compression, 1u16).unwrap();
+        d.write_tag(TiffTag::RowsPerStrip, height).unwrap();
+        d.write_tag(TiffTag::StripOffsets, &[offset][..]).unwrap();
+        d.write_tag(TiffTag::StripByteCounts, &[byte_count][..])
+            .unwrap();
+        d.write_tag(TiffTag::ColorMap, &color_map[..]).unwrap();
+        d.finish().unwrap();
+    }
+
+    fn build_two_frame_rgba16_apng(width: u32, height: u32, delay1_ms: u16, delay2_ms: u16) -> Vec<u8> {
+        let frame1 = image::ImageBuffer::<image::Rgba<u16>, _>::from_pixel(
+            width,
+            height,
+            image::Rgba([65535, 0, 0, 65535]),
+        );
+        let frame2 = image::ImageBuffer::<image::Rgba<u16>, _>::from_pixel(
+            width,
+            height,
+            image::Rgba([0, 0, 65535, 65535]),
+        );
+
+        let mut png1 = Vec::new();
+        DynamicImage::ImageRgba16(frame1)
+            .write_to(&mut Cursor::new(&mut png1), ImageFormat::Png)
+            .expect("encode 16-bit frame1 png");
+
+        let mut png2 = Vec::new();
+        DynamicImage::ImageRgba16(frame2)
+            .write_to(&mut Cursor::new(&mut png2), ImageFormat::Png)
+            .expect("encode 16-bit frame2 png");
+
+        let extract_chunks = |png: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let mut pos = 8usize;
+            let mut ihdr = Vec::new();
+            let mut idat = Vec::new();
+            while pos + 12 <= png.len() {
+                let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+                let ctype = &png[pos + 4..pos + 8];
+                let data = &png[pos + 8..pos + 8 + len];
+                if ctype == b"IHDR" {
+                    ihdr = data.to_vec();
+                } else if ctype == b"IDAT" {
+                    idat.extend_from_slice(data);
+                }
+                pos += 12 + len;
+            }
+            (ihdr, idat)
+        };
+
+        let (ihdr1, idat1) = extract_chunks(&png1);
+        let (_ihdr2, idat2) = extract_chunks(&png2);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr1));
+
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&png_chunk(b"acTL", &actl));
+
+        let make_fctl = |seq: u32, delay_ms: u16| -> Vec<u8> {
+            let mut d = Vec::with_capacity(26);
+            d.extend_from_slice(&seq.to_be_bytes());
+            d.extend_from_slice(&width.to_be_bytes());
+            d.extend_from_slice(&height.to_be_bytes());
+            d.extend_from_slice(&0u32.to_be_bytes());
+            d.extend_from_slice(&0u32.to_be_bytes());
+            d.extend_from_slice(&delay_ms.to_be_bytes());
+            d.extend_from_slice(&1000u16.to_be_bytes());
+            d.push(0);
+            d.push(0);
+            d
+        };
+
+        out.extend_from_slice(&png_chunk(b"fcTL", &make_fctl(0, delay1_ms)));
+        out.extend_from_slice(&png_chunk(b"IDAT", &idat1));
+        out.extend_from_slice(&png_chunk(b"fcTL", &make_fctl(1, delay2_ms)));
+
+        let mut fdat = Vec::with_capacity(4 + idat2.len());
+        fdat.extend_from_slice(&2u32.to_be_bytes());
+        fdat.extend_from_slice(&idat2);
+        out.extend_from_slice(&png_chunk(b"fdAT", &fdat));
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn test_wic_fallback_decodes_all_pages_of_multipage_palette_tiff() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("palette_multi.tiff");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+            write_palette_tiff_page(&mut tiff, 6, 4, 1);
+            write_palette_tiff_page(&mut tiff, 8, 5, 2);
+        }
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        match decode_image_file(&path).unwrap() {
+            DecodedImage::MultiPage(pages) => {
+                assert_eq!(pages.len(), 2, "both palette TIFF pages must be preserved");
+                assert_eq!((pages[0].width, pages[0].height), (6, 4));
+                assert_eq!(&pages[0].data[0..3], &[255, 0, 0]);
+                assert_eq!((pages[1].width, pages[1].height), (8, 5));
+                assert_eq!(&pages[1].data[0..3], &[0, 0, 255]);
+            }
+            other => panic!("expected MultiPage for 2-page palette TIFF, got {other:?}"),
+        }
+
+        // Calling single-frame decode_via_wic directly on a multi-page TIFF must refuse
+        // rather than silently dropping pages 2..N.
+        assert!(decode_via_wic(&path).is_err());
+    }
+
+    #[test]
+    fn test_refuses_multiframe_apng_and_gif_wic_fallback() {
+        let dir = TempDir::new().unwrap();
+
+        // 16-bit APNG: if image::apng fails on frame 0, must NOT fall back to WIC Static frame 0.
+        let apng16_path = dir.path().join("anim16.png");
+        let apng16_bytes = build_two_frame_rgba16_apng(6, 4, 100, 150);
+        std::fs::write(&apng16_path, apng16_bytes).unwrap();
+        match decode_image_file(&apng16_path) {
+            Ok(DecodedImage::Animated { frames, .. }) => {
+                assert_eq!(frames.len(), 2);
+            }
+            Ok(other) => panic!("16-bit APNG must never collapse to {other:?}"),
+            Err(_) => {} // Explicit error is safe; silent Static frame 0 is forbidden.
+        }
+
+        // APNG with valid IDAT (frame 0) + invalid fcTL blend_op so apng decoder fails on frame 0:
+        // must fail rather than falling back to WIC PNG decoder (which ignores acTL/fdAT).
+        let broken_apng_path = dir.path().join("broken_apng.png");
+        let mut broken_apng = build_two_frame_apng(6, 4, 100, 150);
+        // Corrupt the first fcTL chunk's payload/CRC or blend_op so apng fails while IDAT stays intact.
+        if let Some(pos) = broken_apng.windows(4).position(|w| w == b"fcTL") {
+            let fctl_data_start = pos + 4;
+            // Set blend_op (offset 25 in fcTL data) to invalid value 99 and recompute CRC.
+            broken_apng[fctl_data_start + 25] = 99;
+            let crc = crc32(&broken_apng[pos..fctl_data_start + 26]);
+            broken_apng[fctl_data_start + 26..fctl_data_start + 30]
+                .copy_from_slice(&crc.to_be_bytes());
+        }
+        std::fs::write(&broken_apng_path, broken_apng).unwrap();
+        assert!(
+            decode_image_file(&broken_apng_path).is_err(),
+            "broken APNG must error instead of decoding only IDAT via WIC"
+        );
+
+        // Multi-frame GIF passed directly to WIC must be refused (frame_count > 1 non-TIFF).
+        let gif_path = dir.path().join("anim_wic.gif");
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let f1 = Frame::from_parts(
+                RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            let f2 = Frame::from_parts(
+                RgbaImage::from_pixel(4, 4, Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            encoder.encode_frames([f1, f2]).unwrap();
+        }
+        std::fs::write(&gif_path, gif_bytes.clone()).unwrap();
+        assert!(
+            decode_via_wic(&gif_path).is_err(),
+            "WIC must refuse multi-frame GIF instead of dropping frames 1..N"
+        );
+        {
+            let _com = ComGuard::init_multithreaded().unwrap();
+            let err = decode_via_wic_in_apartment(&gif_path, &gif_bytes).unwrap_err();
+            assert!(
+                err.to_string().contains("multi-frame WIC container"),
+                "expected multi-frame WIC refusal, got: {err:#}"
+            );
+        }
+
+        // Animated GIF whose frame 0 fails LZW decode must return MultiFrameFailed (not TryWic).
+        let broken_gif_path = dir.path().join("broken_anim.gif");
+        let mut broken_gif = gif_bytes;
+        assert!(gif_has_multiple_frames(&broken_gif));
+        // Walk past header + GCT + extensions to locate the first real Image Descriptor (0x2C).
+        let mut gpos = 13usize;
+        if (broken_gif[10] & 0x80) != 0 {
+            gpos += 3usize * (1usize << ((broken_gif[10] & 0x07) + 1));
+        }
+        while gpos < broken_gif.len() {
+            match broken_gif[gpos] {
+                0x21 => {
+                    gpos += 2;
+                    gpos = skip_gif_sub_blocks(&broken_gif, gpos).expect("skip gif ext");
+                }
+                0x2C => {
+                    let img_packed = broken_gif[gpos + 9];
+                    let mut lzw_pos = gpos + 10;
+                    if (img_packed & 0x80) != 0 {
+                        lzw_pos += 3usize * (1usize << ((img_packed & 0x07) + 1));
+                    }
+                    // Corrupt LZW minimum code size to invalid value (> 12).
+                    broken_gif[lzw_pos] = 99;
+                    break;
+                }
+                other => panic!("unexpected GIF block byte 0x{other:02X} at {gpos}"),
+            }
+        }
+        std::fs::write(&broken_gif_path, &broken_gif).unwrap();
+        assert!(
+            matches!(
+                decode_raster_bytes(&broken_gif_path, &broken_gif),
+                RasterOutcome::MultiFrameFailed(_)
+            ),
+            "corrupt multi-frame GIF must fail as MultiFrameFailed instead of TryWic"
+        );
+        assert!(decode_image_file(&broken_gif_path).is_err());
+    }
+
+    #[test]
+    fn test_wic_decodes_multiframe_ico_largest_frame() {
+        let dir = TempDir::new().unwrap();
+        let ico_path = dir.path().join("multi.ico");
+
+        let small = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        let large = RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]));
+        let png16 = encode_png_bytes(&DynamicImage::ImageRgba8(small));
+        let png32 = encode_png_bytes(&DynamicImage::ImageRgba8(large));
+
+        let mut ico = Vec::new();
+        // ICONDIR: reserved(0), type(1=icon), count(2)
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&2u16.to_le_bytes());
+
+        let offset1 = 6u32 + 2 * 16;
+        let offset2 = offset1 + u32::try_from(png16.len()).unwrap();
+
+        // Entry 0: 16x16
+        ico.extend_from_slice(&[16, 16, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&u32::try_from(png16.len()).unwrap().to_le_bytes());
+        ico.extend_from_slice(&offset1.to_le_bytes());
+
+        // Entry 1: 32x32
+        ico.extend_from_slice(&[32, 32, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&u32::try_from(png32.len()).unwrap().to_le_bytes());
+        ico.extend_from_slice(&offset2.to_le_bytes());
+
+        ico.extend_from_slice(&png16);
+        ico.extend_from_slice(&png32);
+        std::fs::write(&ico_path, &ico).unwrap();
+
+        let frame = decode_via_wic(&ico_path).expect("multi-resolution ICO should decode via WIC");
+        assert_eq!((frame.width, frame.height), (32, 32));
+        assert_eq!(&frame.data[0..3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn test_rejects_multipage_palette_tiff_when_second_page_corrupt() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("broken_palette_multi.tiff");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+            write_palette_tiff_page(&mut tiff, 6, 4, 1);
+            write_palette_tiff_page(&mut tiff, 8, 5, 2);
+        }
+        let mut bytes = buf.into_inner();
+        // Truncate page 2 data/IFD while keeping IFD0's next_ifd pointer intact.
+        bytes.truncate(bytes.len() - 60);
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(
+            decode_image_file(&path).is_err(),
+            "corrupt 2-page palette TIFF must error instead of returning page 0 as Static"
+        );
     }
 }

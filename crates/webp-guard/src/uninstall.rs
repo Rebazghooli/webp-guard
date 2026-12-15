@@ -63,22 +63,25 @@ fn spawn_detached_self_delete(install_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_uninstall_inner<F>(
+fn run_uninstall_inner<F, S>(
     paths: &AppPaths,
     targets: &RegistryTargets,
     confirm_fn: F,
-    ipc: Option<(&str, &str)>,
+    stop_fn: S,
     spawn_self_delete: bool,
 ) -> anyhow::Result<bool>
 where
     F: FnOnce() -> bool,
+    S: FnOnce() -> bool,
 {
     if !confirm_fn() {
         return Ok(false);
     }
 
-    if let Some((event_name, mutex_name)) = ipc {
-        let _ = signal_stop_and_wait(event_name, mutex_name, Duration::from_secs(5));
+    if !stop_fn() {
+        anyhow::bail!(
+            "Timed out waiting for running WebPGuard instance to exit. Close WebPGuard from the system tray and try uninstalling again."
+        );
     }
 
     remove_all_registry_entries(targets)?;
@@ -111,12 +114,19 @@ pub fn run_uninstall_with<F>(
 where
     F: FnOnce() -> bool,
 {
-    let ipc = if spawn_self_delete {
-        Some((STOP_EVENT_NAME, MUTEX_NAME))
-    } else {
-        None
-    };
-    run_uninstall_inner(paths, targets, confirm_fn, ipc, spawn_self_delete)
+    run_uninstall_inner(
+        paths,
+        targets,
+        confirm_fn,
+        || {
+            if spawn_self_delete {
+                signal_stop_and_wait(STOP_EVENT_NAME, MUTEX_NAME, Duration::from_secs(5))
+            } else {
+                true
+            }
+        },
+        spawn_self_delete,
+    )
 }
 
 #[cfg(test)]
@@ -301,7 +311,7 @@ mod tests {
             &paths,
             &targets,
             || true,
-            Some((&test_event, &test_mutex)),
+            || signal_stop_and_wait(&test_event, &test_mutex, Duration::from_secs(5)),
             false,
         )
         .expect("uninstall inner succeeds");
@@ -311,5 +321,68 @@ mod tests {
         let script = build_self_delete_script(r"C:\Users\Alice Smith\AppData\Local\Programs\WebPGuard");
         assert!(script.contains("timeout /T 1 /NOBREAK"));
         assert!(script.contains(r#"rmdir /S /Q "C:\Users\Alice Smith\AppData\Local\Programs\WebPGuard""#));
+    }
+
+    #[test]
+    fn test_uninstall_aborts_without_deleting_when_stop_signal_times_out() {
+        let (_dir, paths, targets, _cleanup) = setup_fixture();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let test_event = format!(
+            "Local\\WebPGuardTestUninstallTimeoutStop_{}_{}",
+            std::process::id(),
+            seq
+        );
+        let test_mutex = format!(
+            "Local\\WebPGuardTestUninstallTimeoutMutex_{}_{}",
+            std::process::id(),
+            seq
+        );
+
+        let _guard = SingleInstanceGuard::acquire(&test_mutex)
+            .expect("acquire test mutex")
+            .expect("mutex should be Some");
+        let _stop = StopSignal::create(&test_event).expect("create test stop signal");
+
+        // Keep `_guard` held past the timeout so `signal_stop_and_wait` returns `false`.
+        let err = run_uninstall_inner(
+            &paths,
+            &targets,
+            || true,
+            || signal_stop_and_wait(&test_event, &test_mutex, Duration::from_millis(80)),
+            false,
+        )
+        .expect_err("uninstall must fail when running instance refuses to exit");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("exit")
+                || err.to_string().to_ascii_lowercase().contains("timed out"),
+            "unexpected error message: {err:#}"
+        );
+
+        // Also verify stop_fn returning false directly aborts cleanly.
+        assert!(
+            run_uninstall_inner(&paths, &targets, || true, || false, false).is_err(),
+            "stop_fn returning false must abort uninstall"
+        );
+
+        assert!(
+            is_auto_start_enabled(&targets).expect("query auto-start after timeout"),
+            "auto-start entry must remain intact when stop times out"
+        );
+        assert!(
+            subkey_exists(&targets.uninstall_subkey),
+            "uninstall registry key must remain intact when stop times out"
+        );
+        assert!(
+            paths.start_menu_shortcut.exists(),
+            "Start Menu shortcut must remain intact when stop times out"
+        );
+        assert!(
+            paths.config_file.exists(),
+            "config.json must remain intact when stop times out"
+        );
+        assert!(
+            paths.log_file.exists(),
+            "log file must remain intact when stop times out"
+        );
     }
 }

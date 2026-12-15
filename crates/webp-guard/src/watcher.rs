@@ -328,13 +328,23 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn drain_stale_notifications(&mut self, rx: &mpsc::Receiver<WorkerInput>) {
+    fn drain_stale_notifications(
+        &mut self,
+        rx: &mpsc::Receiver<WorkerInput>,
+        exclude_gen: Option<u64>,
+    ) -> Vec<(u64, notify::Result<Event>)> {
+        let mut retained = Vec::new();
         while let Ok(item) = rx.try_recv() {
             match item {
-                WorkerInput::Notify { .. } => {}
+                WorkerInput::Notify { gen, res } => {
+                    if exclude_gen == Some(gen) {
+                        retained.push((gen, res));
+                    }
+                }
                 WorkerInput::Control(ctrl) => self.deferred_controls.push_back(ctrl),
             }
         }
+        retained
     }
 
     fn handle_control(&mut self, msg: ControlMsg, rx: &mpsc::Receiver<WorkerInput>) -> bool {
@@ -343,11 +353,11 @@ impl WorkerState {
                 if paused {
                     self.paused.store(true, Ordering::SeqCst);
                     self.pending_debounce.clear();
-                    self.drain_stale_notifications(rx);
+                    let _ = self.drain_stale_notifications(rx, None);
                 } else {
                     // Drain stale pause-era events and refresh baseline before clearing `paused`
                     // so files added during pause are never converted even if renamed later.
-                    self.drain_stale_notifications(rx);
+                    let _ = self.drain_stale_notifications(rx, None);
                     {
                         let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
                         baseline.refresh(&self.folder, self.recursive);
@@ -411,7 +421,7 @@ impl WorkerState {
         self.watcher = None;
         self.pending_debounce.clear();
         self.watch_gen = next_gen;
-        self.drain_stale_notifications(rx);
+        let retained_notifies = self.drain_stale_notifications(rx, Some(next_gen));
         {
             let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
             *baseline = new_baseline;
@@ -419,6 +429,9 @@ impl WorkerState {
         self.folder = new_folder;
         self.recursive = recursive;
         self.watcher = Some(new_watcher);
+        for (gen, res) in retained_notifies {
+            self.handle_notify(gen, res);
+        }
         Ok(())
     }
 
@@ -1563,5 +1576,133 @@ mod tests {
         );
 
         watcher.stop();
+    }
+
+    #[test]
+    fn test_switch_folder_preserves_early_next_gen_notifications() {
+        let root = TempDir::new().expect("temp root");
+        let folder_a = root.path().join("a");
+        let folder_b = root.path().join("b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+
+        let old_a = folder_a.join("old_a.png");
+        let early_b = folder_b.join("early_b.png");
+        write_test_png(&old_a);
+
+        let (tx, rx) = mpsc::channel();
+        let watcher_a = create_watcher(&folder_a, true, 1, tx.clone()).expect("watch folder_a");
+        let mut state = WorkerState {
+            folder: folder_a.clone(),
+            quality: webp_guard_core::DEFAULT_WEBP_QUALITY,
+            recursive: true,
+            watch_gen: 1,
+            watcher: Some(watcher_a),
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            folder_epoch: Arc::new(AtomicU64::new(0)),
+            baseline: Arc::new(Mutex::new(BaselineIndex::from_dir(&folder_a, true))),
+            logger: test_logger(root.path()),
+            pending_debounce: HashMap::new(),
+            deferred_controls: VecDeque::new(),
+            tx: tx.clone(),
+        };
+
+        // Queue a stale gen-1 notification before switching folders.
+        let old_event = Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(old_a.clone());
+        tx.send(WorkerInput::Notify {
+            gen: 1,
+            res: Ok(old_event),
+        })
+        .unwrap();
+
+        let early_b_clone = early_b.clone();
+        state
+            .switch_folder_with(folder_b.clone(), true, &rx, |new_dir, rec, next_gen, wtx| {
+                // Create a new file in folder_b and emit a gen-2 Notify BEFORE switch_folder_with drains rx.
+                write_test_png(&early_b_clone);
+                let new_event = Event::new(EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(early_b_clone);
+                wtx.send(WorkerInput::Notify {
+                    gen: next_gen,
+                    res: Ok(new_event),
+                })
+                .unwrap();
+                create_watcher(new_dir, rec, next_gen, wtx)
+            })
+            .expect("switch_folder_with succeeds");
+
+        assert_eq!(state.watch_gen, 2);
+        assert_eq!(state.folder, folder_b);
+        assert!(
+            !state.pending_debounce.contains_key(&old_a),
+            "stale gen-1 notification must be discarded"
+        );
+        assert!(
+            state.pending_debounce.contains_key(&early_b),
+            "early next_gen notification emitted during switch_folder_with must NOT be dropped"
+        );
+    }
+
+    #[test]
+    fn test_drain_stale_notifications_respects_exclude_gen() {
+        let root = TempDir::new().expect("temp root");
+        let watch_dir = root.path().join("watched");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut state = WorkerState {
+            folder: watch_dir.clone(),
+            quality: webp_guard_core::DEFAULT_WEBP_QUALITY,
+            recursive: true,
+            watch_gen: 2,
+            watcher: None,
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            folder_epoch: Arc::new(AtomicU64::new(0)),
+            baseline: Arc::new(Mutex::new(BaselineIndex::default())),
+            logger: test_logger(root.path()),
+            pending_debounce: HashMap::new(),
+            deferred_controls: VecDeque::new(),
+            tx: tx.clone(),
+        };
+
+        let p_old = watch_dir.join("old.png");
+        let p_new = watch_dir.join("new.png");
+        tx.send(WorkerInput::Notify {
+            gen: 1,
+            res: Ok(Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(p_old.clone())),
+        })
+        .unwrap();
+        tx.send(WorkerInput::Control(ControlMsg::Stop)).unwrap();
+        tx.send(WorkerInput::Notify {
+            gen: 2,
+            res: Ok(Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(p_new.clone())),
+        })
+        .unwrap();
+
+        let retained = state.drain_stale_notifications(&rx, Some(2));
+        assert_eq!(retained.len(), 1, "only gen-2 notification should be retained");
+        assert_eq!(retained[0].0, 2);
+        assert_eq!(
+            retained[0].1.as_ref().unwrap().paths,
+            vec![p_new.clone()],
+            "retained notification path mismatch"
+        );
+        assert_eq!(
+            state.deferred_controls.len(),
+            1,
+            "control messages must be preserved in deferred_controls"
+        );
+
+        // Passing None (used by pause/resume) must discard all Notify generations.
+        tx.send(WorkerInput::Notify {
+            gen: 2,
+            res: Ok(Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(p_new)),
+        })
+        .unwrap();
+        let none_retained = state.drain_stale_notifications(&rx, None);
+        assert!(none_retained.is_empty(), "exclude_gen=None must drain all notifications");
     }
 }
