@@ -12,8 +12,11 @@ anyhow = "1"
 flate2 = "1"
 image = { version = ">=0.25.5, <=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "tga", "pnm", "dds", "ff", "qoi", "exr", "hdr", "rayon"] }
 kamadak-exif = "0.6"
+libwebp-sys = "0.9"
 resvg = "0.45"
 tiff = "0.10"
+webp = { version = "0.3", default-features = false }
+webp-guard-core = { path = "../webp-guard-core" }
 
 [dependencies.windows]
 version = "0.58"
@@ -24,4 +27,5 @@ features = [
 ]
 
 [dev-dependencies]
+image = { version = ">=0.25.5, <=0.25.9", default-features = false, features = ["webp"] }
 tempfile = "3"
