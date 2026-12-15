@@ -22,6 +22,36 @@ pub struct ConversionOutcome {
     pub output_bytes: u64,
 }
 
+/// Error returned when WebP output(s) were verified and committed on disk,
+/// but removing the original `source` file failed afterward.
+#[derive(Debug)]
+pub struct PostCommitDeleteError {
+    pub outputs: Vec<PathBuf>,
+    pub source_error: std::io::Error,
+}
+
+impl std::fmt::Display for PostCommitDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outs: Vec<String> = self
+            .outputs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        write!(
+            f,
+            "committed WebP output(s) [{}], but failed to permanently delete source file: {}",
+            outs.join(", "),
+            self.source_error
+        )
+    }
+}
+
+impl std::error::Error for PostCommitDeleteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source_error)
+    }
+}
+
 fn path_exists_on_disk(path: &Path) -> bool {
     path.exists() || std::fs::symlink_metadata(path).is_ok()
 }
@@ -702,12 +732,12 @@ pub fn convert_and_replace_file(source: &Path, quality: f32) -> anyhow::Result<C
     let outputs = write_and_commit_outputs(parent_dir, stem, &target_paths, &buffers)?;
     let output_bytes = buffers.iter().map(|b| b.len() as u64).sum();
 
-    std::fs::remove_file(source).with_context(|| {
-        format!(
-            "failed to permanently delete source file {} after verified WebP conversion",
-            source.display()
-        )
-    })?;
+    if let Err(source_error) = std::fs::remove_file(source) {
+        return Err(anyhow::Error::new(PostCommitDeleteError {
+            outputs,
+            source_error,
+        }));
+    }
 
     Ok(ConversionOutcome {
         outputs,
@@ -1165,5 +1195,39 @@ mod tests {
             vec![(11, 7), (13, 9), (15, 11), (17, 13), (19, 15), (21, 17)]
         );
         assert!(!has_temp_files(dir.path()));
+    }
+
+    #[test]
+    fn test_post_commit_delete_failure_returns_structured_error() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("readonly_src.png");
+        let rgba = RgbaImage::from_pixel(12, 12, Rgba([10, 140, 220, 255]));
+        DynamicImage::ImageRgba8(rgba)
+            .save_with_format(&src, ImageFormat::Png)
+            .unwrap();
+
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+
+        let err = convert_and_replace_file(&src, webp_guard_core::DEFAULT_WEBP_QUALITY)
+            .expect_err("read-only source cannot be deleted on Windows");
+
+        // Ensure cleanup succeeds when TempDir drops.
+        let mut rw = std::fs::metadata(&src).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&src, rw).unwrap();
+
+        let post_err = err
+            .downcast_ref::<PostCommitDeleteError>()
+            .expect("error should downcast to PostCommitDeleteError");
+        let expected_out = dir.path().join("readonly_src.webp");
+        assert_eq!(post_err.outputs, vec![expected_out.clone()]);
+        assert!(expected_out.exists(), "committed WebP output must exist");
+        assert_eq!(
+            post_err.source_error.kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 }

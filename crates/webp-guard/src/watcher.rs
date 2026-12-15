@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
-use crate::encoder::convert_and_replace_file;
+use crate::encoder::{convert_and_replace_file, PostCommitDeleteError};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(350);
 const LOCK_WAIT_MAX: Duration = Duration::from_secs(10);
@@ -143,12 +143,17 @@ fn should_ignore_under_root(root: &Path, path: &Path) -> bool {
     if should_ignore_path(path) {
         return true;
     }
-    // Check relative components below `root` so hidden subtrees like `.git/` are skipped,
-    // without falsely matching dot-prefixed ancestor temp dirs (e.g. `Temp\.tmpXYZ`).
+    // Check relative components below `root` so hidden subtrees (like `.git/`) and
+    // symlinks/junctions are skipped without matching dot-prefixed temp ancestors (e.g. `Temp\.tmpXYZ`).
     if let Ok(rel) = path.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
         for component in rel.components() {
             if let Component::Normal(seg) = component {
                 if should_ignore_name(&seg.to_string_lossy()) {
+                    return true;
+                }
+                cur.push(seg);
+                if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
                     return true;
                 }
             }
@@ -159,6 +164,9 @@ fn should_ignore_under_root(root: &Path, path: &Path) -> bool {
 
 fn collect_eligible_files(root: &Path, recursive: bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return files;
+    }
     let mut dirs = vec![root.to_path_buf()];
 
     while let Some(dir) = dirs.pop() {
@@ -208,6 +216,10 @@ impl BaselineIndex {
     /// Returns `true` if `id` belongs to a known pre-existing or paused-era file.
     pub fn contains_id(&self, id: &FileIdKey) -> bool {
         self.ids.contains(id)
+    }
+
+    pub(crate) fn insert_id(&mut self, id: FileIdKey) {
+        self.ids.insert(id);
     }
 
     /// Rebuilds the baseline snapshot from `root` while ignoring ineligible files/subtrees.
@@ -369,6 +381,19 @@ impl WorkerState {
         recursive: bool,
         rx: &mpsc::Receiver<WorkerInput>,
     ) -> anyhow::Result<()> {
+        self.switch_folder_with(new_folder, recursive, rx, create_watcher)
+    }
+
+    fn switch_folder_with<F>(
+        &mut self,
+        new_folder: PathBuf,
+        recursive: bool,
+        rx: &mpsc::Receiver<WorkerInput>,
+        watcher_factory: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce(&Path, bool, u64, mpsc::Sender<WorkerInput>) -> anyhow::Result<RecommendedWatcher>,
+    {
         if !new_folder.is_dir() {
             anyhow::bail!(
                 "watch folder does not exist or is not a directory: {}",
@@ -376,17 +401,20 @@ impl WorkerState {
             );
         }
 
+        // Compute the new baseline and start the replacement OS watch BEFORE touching
+        // any live state, so a watch failure leaves the previous folder fully intact.
+        let next_gen = self.watch_gen.wrapping_add(1);
+        let new_baseline = BaselineIndex::from_dir(&new_folder, recursive);
+        let new_watcher = watcher_factory(&new_folder, recursive, next_gen, self.tx.clone())?;
+
         self.watcher = None;
         self.pending_debounce.clear();
-        self.watch_gen = self.watch_gen.wrapping_add(1);
+        self.watch_gen = next_gen;
         self.drain_stale_notifications(rx);
-
         {
             let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-            baseline.refresh(&new_folder, recursive);
+            *baseline = new_baseline;
         }
-
-        let new_watcher = create_watcher(&new_folder, recursive, self.watch_gen, self.tx.clone())?;
         self.folder = new_folder;
         self.recursive = recursive;
         self.watcher = Some(new_watcher);
@@ -394,6 +422,17 @@ impl WorkerState {
     }
 
     fn handle_notify(&mut self, gen: u64, res: notify::Result<Event>) {
+        self.handle_notify_with(gen, res, |path| {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            let ft = meta.file_type();
+            Some((ft.is_symlink(), ft.is_dir(), ft.is_file()))
+        });
+    }
+
+    fn handle_notify_with<S>(&mut self, gen: u64, res: notify::Result<Event>, mut stat_fn: S)
+    where
+        S: FnMut(&Path) -> Option<(bool, bool, bool)>,
+    {
         if gen != self.watch_gen || self.paused.load(Ordering::Acquire) {
             return;
         }
@@ -416,16 +455,13 @@ impl WorkerState {
         );
 
         let target_paths: Vec<&PathBuf> = match event.kind {
-            EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_)) => {
+            // `notify 7` on Windows maps FILE_ACTION_MODIFIED exclusively to ModifyKind::Any.
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any) => {
                 event.paths.iter().collect()
             }
             EventKind::Modify(ModifyKind::Name(rename_mode)) => match rename_mode {
                 RenameMode::From => return,
-                RenameMode::Both => event
-                    .paths
-                    .last()
-                    .into_iter()
-                    .collect(),
+                RenameMode::Both => event.paths.last().into_iter().collect(),
                 RenameMode::To | RenameMode::Any | RenameMode::Other => {
                     event.paths.iter().collect()
                 }
@@ -435,16 +471,22 @@ impl WorkerState {
 
         let deadline = Instant::now() + EVENT_DEBOUNCE;
         for path in target_paths {
-            if !self.recursive && path.parent() != Some(self.folder.as_path()) && !path.is_dir() {
-                continue;
-            }
             if should_ignore_under_root(&self.folder, path) {
                 continue;
             }
-            if path.is_dir() {
+            let Some((is_symlink, is_dir, is_file)) = stat_fn(path) else {
+                continue;
+            };
+            if is_symlink {
+                continue;
+            }
+            if is_dir {
                 if is_dir_walk_event && path != &self.folder {
                     self.enqueue_moved_directory(path, deadline);
                 }
+                continue;
+            }
+            if !is_file || (!self.recursive && path.parent() != Some(self.folder.as_path())) {
                 continue;
             }
             self.pending_debounce.insert(path.clone(), deadline);
@@ -546,10 +588,33 @@ impl WorkerState {
                 );
             }
             Err(err) => {
-                self.logger.log(
-                    "WARN",
-                    &format!("skipped/failed conversion for {}: {err:#}", path.display()),
-                );
+                if let Some(post_err) = err.downcast_ref::<PostCommitDeleteError>() {
+                    if let Ok(id) = file_id_for_path(path) {
+                        self.baseline
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert_id(id);
+                    }
+                    let outs: Vec<String> = post_err
+                        .outputs
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    self.logger.log(
+                        "WARN",
+                        &format!(
+                            "committed WebP output(s) [{}] for {}, but failed to delete source (recorded in baseline to prevent duplicates): {}",
+                            outs.join(", "),
+                            path.display(),
+                            post_err.source_error
+                        ),
+                    );
+                } else {
+                    self.logger.log(
+                        "WARN",
+                        &format!("skipped/failed conversion for {}: {err:#}", path.display()),
+                    );
+                }
             }
         }
     }
@@ -1245,5 +1310,256 @@ mod tests {
         assert!(!rec.contains_id(&added_id));
         rec.refresh(dir.path(), true);
         assert!(rec.contains_id(&added_id));
+    }
+
+    #[test]
+    fn test_modify_any_converts_file_overwritten_after_initial_create_failure() {
+        let dir = TempDir::new().expect("temp dir");
+        let log_path = dir.path().join("watcher-test.log");
+        let logger = Arc::new(BoundedLogger::new(log_path.clone(), 64 * 1024));
+        let watcher = WatcherController::start(
+            dir.path().to_path_buf(),
+            webp_guard_core::DEFAULT_WEBP_QUALITY,
+            true,
+            false,
+            logger,
+        )
+        .expect("start watcher");
+
+        let rewrite_png = dir.path().join("rewrite.png");
+        std::fs::write(&rewrite_png, b"not yet valid image").expect("write placeholder");
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|s| s.contains("rewrite.png"))
+                    .unwrap_or(false)
+            }),
+            "expected initial invalid create to finish and log"
+        );
+
+        // Overwriting in place triggers FILE_ACTION_MODIFIED -> EventKind::Modify(ModifyKind::Any).
+        write_test_png(&rewrite_png);
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                dir.path().join("rewrite.webp").exists() && !rewrite_png.exists()
+            }),
+            "expected in-place modified PNG to convert to rewrite.webp and be deleted"
+        );
+
+        watcher.stop();
+    }
+
+    #[test]
+    fn test_switch_folder_error_preserves_previous_watcher_and_baseline() {
+        let root = TempDir::new().expect("temp root");
+        let folder_a = root.path().join("a");
+        let folder_b = root.path().join("b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+
+        let pre_a = folder_a.join("pre_a.png");
+        write_test_png(&pre_a);
+        let pre_a_id = file_id_for_path(&pre_a).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let baseline = Arc::new(Mutex::new(BaselineIndex::from_dir(&folder_a, true)));
+        let watcher_a = create_watcher(&folder_a, true, 1, tx.clone()).expect("watch folder_a");
+        let mut state = WorkerState {
+            folder: folder_a.clone(),
+            quality: webp_guard_core::DEFAULT_WEBP_QUALITY,
+            recursive: true,
+            watch_gen: 1,
+            watcher: Some(watcher_a),
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            folder_epoch: Arc::new(AtomicU64::new(0)),
+            baseline: Arc::clone(&baseline),
+            logger: test_logger(root.path()),
+            pending_debounce: HashMap::from([(folder_a.join("queued.png"), Instant::now())]),
+            deferred_controls: VecDeque::new(),
+            tx,
+        };
+
+        let err = state
+            .switch_folder_with(folder_b, true, &rx, |_, _, _, _| {
+                anyhow::bail!("simulated watch failure")
+            })
+            .expect_err("expected switch_folder_with failure");
+        assert!(err.to_string().contains("simulated watch failure"));
+        assert_eq!(state.folder, folder_a);
+        assert!(state.watcher.is_some());
+        assert_eq!(state.watch_gen, 1);
+        assert!(state.pending_debounce.contains_key(&folder_a.join("queued.png")));
+        assert!(baseline.lock().unwrap().contains_id(&pre_a_id));
+
+        // End-to-end check: failed set_folder keeps existing WatcherController functional.
+        let controller = WatcherController::start(
+            folder_a.clone(),
+            webp_guard_core::DEFAULT_WEBP_QUALITY,
+            true,
+            false,
+            test_logger(root.path()),
+        )
+        .expect("start controller");
+        assert!(controller.set_folder(root.path().join("missing"), true).is_err());
+
+        let pre_a_renamed = folder_a.join("pre_a_renamed.png");
+        std::fs::rename(&pre_a, &pre_a_renamed).unwrap();
+        let new_a = folder_a.join("after_err.png");
+        write_test_png(&new_a);
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                folder_a.join("after_err.webp").exists() && !new_a.exists()
+            }),
+            "expected previous folder watching to remain active after set_folder error"
+        );
+        assert!(pre_a_renamed.exists() && !folder_a.join("pre_a_renamed.webp").exists());
+        controller.stop();
+    }
+
+    #[test]
+    fn test_directory_junction_does_not_escape_watched_root() {
+        let root = TempDir::new().expect("temp root");
+        let watch_dir = root.path().join("watched");
+        let outside_dir = root.path().join("outside_secret");
+        let real_sub = watch_dir.join("real_sub");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&real_sub).unwrap();
+
+        let secret_png = outside_dir.join("secret.png");
+        write_test_png(&secret_png);
+        let sub_png = real_sub.join("inside.png");
+        write_test_png(&sub_png);
+
+        // Verify handle_notify skips symlink/junction directories even if Create/Rename fires,
+        // and does NOT re-walk real directories on Modify(ModifyKind::Any).
+        let (tx, _rx) = mpsc::channel();
+        let mut state = WorkerState {
+            folder: watch_dir.clone(),
+            quality: webp_guard_core::DEFAULT_WEBP_QUALITY,
+            recursive: true,
+            watch_gen: 1,
+            watcher: None,
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            folder_epoch: Arc::new(AtomicU64::new(0)),
+            baseline: Arc::new(Mutex::new(BaselineIndex::default())),
+            logger: test_logger(root.path()),
+            pending_debounce: HashMap::new(),
+            deferred_controls: VecDeque::new(),
+            tx,
+        };
+
+        let link_event = Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+            .add_path(outside_dir.clone());
+        state.handle_notify_with(1, Ok(link_event), |_| Some((true, true, false)));
+        assert!(
+            state.pending_debounce.is_empty(),
+            "symlink/junction directory must never enqueue target files"
+        );
+
+        let dir_modify_event = Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(real_sub.clone());
+        state.handle_notify(1, Ok(dir_modify_event));
+        assert!(
+            state.pending_debounce.is_empty(),
+            "Modify(ModifyKind::Any) on a directory must not re-walk subdirectories"
+        );
+
+        // Attempt live NTFS junction creation (unprivileged on normal Windows; blocked by sandbox token).
+        let junction_path = watch_dir.join("escape_link");
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction_path)
+            .arg(&outside_dir)
+            .output()
+            .expect("invoke cmd mklink /J");
+        if output.status.success() {
+            assert!(
+                collect_eligible_files(&junction_path, true).is_empty(),
+                "collect_eligible_files must not traverse a directory junction"
+            );
+            let watcher = WatcherController::start(
+                watch_dir.clone(),
+                webp_guard_core::DEFAULT_WEBP_QUALITY,
+                true,
+                false,
+                test_logger(root.path()),
+            )
+            .expect("start watcher");
+            std::thread::sleep(Duration::from_millis(900));
+            assert!(secret_png.exists());
+            assert!(!outside_dir.join("secret.webp").exists());
+            watcher.stop();
+            let _ = std::fs::remove_dir(&junction_path);
+        } else {
+            eprintln!(
+                "NOTE: live mklink /J skipped due to sandbox/privilege restriction: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+
+    #[test]
+    fn test_post_commit_delete_failure_records_baseline_and_prevents_duplicates() {
+        let root = TempDir::new().expect("temp root");
+        let watch_dir = root.path().join("watched");
+        let staging_dir = root.path().join("staging");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let log_path = root.path().join("watcher-test.log");
+        let logger = Arc::new(BoundedLogger::new(log_path.clone(), 64 * 1024));
+        let watcher = WatcherController::start(
+            watch_dir.clone(),
+            webp_guard_core::DEFAULT_WEBP_QUALITY,
+            true,
+            false,
+            logger,
+        )
+        .expect("start watcher");
+
+        // Stage a read-only PNG outside and move it in so Windows remove_file fails after commit.
+        let staged_ro = staging_dir.join("ro.png");
+        write_test_png(&staged_ro);
+        let mut perms = std::fs::metadata(&staged_ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&staged_ro, perms).unwrap();
+
+        let watched_ro = watch_dir.join("ro.png");
+        std::fs::rename(&staged_ro, &watched_ro).expect("move readonly png into watched");
+
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                watch_dir.join("ro.webp").exists()
+                    && std::fs::read_to_string(&log_path)
+                        .map(|s| s.contains("ro.webp") && s.contains("WARN"))
+                        .unwrap_or(false)
+            }),
+            "expected ro.webp to be committed and post-commit delete failure logged"
+        );
+        assert!(watched_ro.exists(), "read-only source should still exist");
+
+        // Clear readonly and rename/touch ro.png; baseline recording must prevent duplicate outputs.
+        let mut rw_perms = std::fs::metadata(&watched_ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        std::fs::set_permissions(&watched_ro, rw_perms).unwrap();
+
+        let ro_renamed = watch_dir.join("ro_again.png");
+        std::fs::rename(&watched_ro, &ro_renamed).expect("rename remaining source");
+        std::thread::sleep(Duration::from_millis(900));
+
+        assert!(
+            ro_renamed.exists(),
+            "source recorded after PostCommitDeleteError must stay ignored"
+        );
+        assert!(
+            !watch_dir.join("ro_1.webp").exists() && !watch_dir.join("ro_again.webp").exists(),
+            "must not create duplicate WebP outputs for post-commit undeleted source"
+        );
+
+        watcher.stop();
     }
 }
