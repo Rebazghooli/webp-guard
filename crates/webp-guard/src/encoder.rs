@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 
@@ -11,6 +12,7 @@ use crate::decoder::{decode_image_file, AnimFrame, DecodedImage, PixelFormat, St
 
 const WEBP_MAX_DIMENSION: u32 = 16383;
 const MIN_ANIM_FRAME_DELAY_MS: u32 = 10;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Metadata summary returned after converting a source image and replacing it on disk.
 #[derive(Debug, Clone)]
@@ -389,9 +391,173 @@ fn resolve_target_paths(dir: &Path, stem: &str, count: usize, is_multipage: bool
     paths
 }
 
+fn next_temp_token() -> String {
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{pid}-{seq}")
+}
+
+fn is_hard_link_fallback_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::Unsupported
+        || err.kind() == ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(1 | 50))
+}
+
+#[cfg(windows)]
+fn move_file_no_overwrite(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 paths; flag 0 forbids overwriting `dst`.
+    match unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    } {
+        Ok(()) => Ok(()),
+        Err(win_err) => {
+            let code = win_err.code().0 as u32;
+            let os_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
+                (code & 0xFFFF) as i32
+            } else {
+                code as i32
+            };
+            Err(std::io::Error::from_raw_os_error(os_code))
+        }
+    }
+}
+
+fn commit_temp_without_overwrite(
+    parent_dir: &Path,
+    stem: &str,
+    page_number: Option<usize>,
+    temp_path: &Path,
+    desired_target: &Path,
+    reserved_final: &HashSet<PathBuf>,
+    cleanup: &mut TransactionCleanup,
+) -> anyhow::Result<PathBuf> {
+    let base = match page_number {
+        Some(n) => format!("{stem}_page{n}"),
+        None => stem.to_string(),
+    };
+
+    let mut suffix = 0usize;
+    loop {
+        let candidate = if suffix == 0 {
+            desired_target.to_path_buf()
+        } else {
+            parent_dir.join(format!("{base}_{suffix}.webp"))
+        };
+        suffix += 1;
+
+        if contains_path_case_insensitive(reserved_final, &candidate)
+            || (suffix > 1
+                && candidate
+                    .as_os_str()
+                    .eq_ignore_ascii_case(desired_target.as_os_str()))
+        {
+            continue;
+        }
+
+        match std::fs::hard_link(temp_path, &candidate) {
+            Ok(()) => {
+                // Record output before unlinking temp_path so rollback cleans both on error.
+                cleanup.outputs.push(candidate.clone());
+                std::fs::remove_file(temp_path).with_context(|| {
+                    format!(
+                        "failed to unlink staged temp {} after linking {}",
+                        temp_path.display(),
+                        candidate.display()
+                    )
+                })?;
+                cleanup.temps.retain(|p| p != temp_path);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) if is_hard_link_fallback_error(&err) => {
+                #[cfg(windows)]
+                match move_file_no_overwrite(temp_path, &candidate) {
+                    Ok(()) => {
+                        cleanup.temps.retain(|p| p != temp_path);
+                        cleanup.outputs.push(candidate.clone());
+                        return Ok(candidate);
+                    }
+                    Err(mv_err) if mv_err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(mv_err) => {
+                        return Err(mv_err).with_context(|| {
+                            format!(
+                                "failed to commit temp {} to {}",
+                                temp_path.display(),
+                                candidate.display()
+                            )
+                        });
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if err.kind() != ErrorKind::Unsupported {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to commit temp {} to {}",
+                                temp_path.display(),
+                                candidate.display()
+                            )
+                        });
+                    }
+                    if path_exists_on_disk(&candidate) {
+                        continue;
+                    }
+                    std::fs::rename(temp_path, &candidate).with_context(|| {
+                        format!(
+                            "failed to rename {} to {}",
+                            temp_path.display(),
+                            candidate.display()
+                        )
+                    })?;
+                    cleanup.temps.retain(|p| p != temp_path);
+                    cleanup.outputs.push(candidate.clone());
+                    return Ok(candidate);
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to commit temp {} to {}",
+                        temp_path.display(),
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
 fn write_and_commit_outputs(
     parent_dir: &Path,
     stem: &str,
+    target_paths: &[PathBuf],
+    buffers: &[Vec<u8>],
+) -> anyhow::Result<Vec<PathBuf>> {
+    write_and_commit_outputs_with_token(parent_dir, stem, &next_temp_token(), target_paths, buffers)
+}
+
+fn write_and_commit_outputs_with_token(
+    parent_dir: &Path,
+    stem: &str,
+    temp_token: &str,
     target_paths: &[PathBuf],
     buffers: &[Vec<u8>],
 ) -> anyhow::Result<Vec<PathBuf>> {
@@ -406,13 +572,12 @@ fn write_and_commit_outputs(
     let mut cleanup = TransactionCleanup::new();
     let mut staged = Vec::with_capacity(buffers.len());
 
-    // Phase 1: stage all temp files, flush/sync, and check metadata lengths before renaming.
+    // Phase 1: stage all unique temp files with create_new(true), flush/sync, and check lengths.
     for (idx, (buf, target)) in buffers.iter().zip(target_paths.iter()).enumerate() {
-        let temp_path = parent_dir.join(format!(".{stem}.webpguard-tmp.{idx}"));
+        let temp_path = parent_dir.join(format!(".{stem}.{temp_token}.webpguard-tmp.{idx}"));
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&temp_path)
             .with_context(|| format!("failed to create temp WebP file {}", temp_path.display()))?;
         // Track only temp files this call opened so pre-existing entries (e.g. dirs) stay untouched.
@@ -440,31 +605,22 @@ fn write_and_commit_outputs(
         staged.push((temp_path, target.clone(), expected_len));
     }
 
-    // Phase 2: rename each staged temp to its collision-free final path and verify on disk.
+    // Phase 2: atomically link each temp file to a non-existing target (without overwrite) and verify.
     let mut reserved_final = HashSet::new();
     let mut final_outputs = Vec::with_capacity(staged.len());
     let is_multipage = target_paths.len() > 1;
     for (idx, (temp_path, desired_target, expected_len)) in staged.into_iter().enumerate() {
-        let final_path = if path_exists_on_disk(&desired_target)
-            || contains_path_case_insensitive(&reserved_final, &desired_target)
-        {
-            let page_num = if is_multipage { Some(idx + 1) } else { None };
-            next_available_webp_path_excluding(parent_dir, stem, page_num, &reserved_final)
-        } else {
-            desired_target
-        };
+        let page_num = if is_multipage { Some(idx + 1) } else { None };
+        let final_path = commit_temp_without_overwrite(
+            parent_dir,
+            stem,
+            page_num,
+            &temp_path,
+            &desired_target,
+            &reserved_final,
+            &mut cleanup,
+        )?;
         reserved_final.insert(final_path.clone());
-
-        std::fs::rename(&temp_path, &final_path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                temp_path.display(),
-                final_path.display()
-            )
-        })?;
-
-        cleanup.temps.retain(|p| p != &temp_path);
-        cleanup.outputs.push(final_path.clone());
 
         let disk_meta = std::fs::metadata(&final_path)
             .with_context(|| format!("missing finalized WebP output {}", final_path.display()))?;
@@ -727,6 +883,16 @@ mod tests {
         assert_eq!(image::open(&page2_webp).unwrap().dimensions(), (16, 10));
     }
 
+    fn has_temp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains("webpguard-tmp") && entry.path().is_file())
+        })
+    }
+
     #[test]
     fn test_failed_decode_or_unwritable_output_preserves_source_and_cleans_temp() {
         let dir = TempDir::new().unwrap();
@@ -736,47 +902,66 @@ mod tests {
         assert!(convert_and_replace_file(&bad_jpg, 85.0).is_err());
         assert!(bad_jpg.exists(), "non-image source must stay on disk");
         assert!(!dir.path().join("bad.webp").exists());
-        assert!(!dir.path().join(".bad.webpguard-tmp.0").exists());
+        assert!(!has_temp_files(dir.path()));
 
-        let blocked_png = dir.path().join("blocked.png");
-        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30])))
-            .save_with_format(&blocked_png, ImageFormat::Png)
-            .unwrap();
-        let conflict_dir = dir.path().join(".blocked.webpguard-tmp.0");
+        let sample = encode_static_frame(
+            &StaticFrame {
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgb8,
+                data: vec![120; 8 * 8 * 3],
+            },
+            85.0,
+        )
+        .unwrap();
+
+        // Conflicting directory at temp_path prevents staging without touching directory
+        let conflict_dir = dir.path().join(".blocked.tok-a.webpguard-tmp.0");
         std::fs::create_dir(&conflict_dir).unwrap();
-
-        assert!(convert_and_replace_file(&blocked_png, 85.0).is_err());
-        assert!(
-            blocked_png.exists(),
-            "source must be preserved on write error"
-        );
+        assert!(write_and_commit_outputs_with_token(
+            dir.path(),
+            "blocked",
+            "tok-a",
+            &[dir.path().join("blocked.webp")],
+            std::slice::from_ref(&sample),
+        )
+        .is_err());
         assert!(!dir.path().join("blocked.webp").exists());
         assert!(
             conflict_dir.is_dir(),
             "pre-existing conflicting directory must not be deleted"
         );
 
-        let multi_tiff = dir.path().join("multi.tiff");
-        let mut tiff_buf = Cursor::new(Vec::new());
-        {
-            let mut tiff_enc = tiff::encoder::TiffEncoder::new(&mut tiff_buf).unwrap();
-            let p1 = vec![180u8; 8 * 8 * 3];
-            tiff_enc
-                .write_image::<tiff::encoder::colortype::RGB8>(8, 8, &p1)
-                .unwrap();
-            let p2 = vec![90u8; 8 * 8 * 3];
-            tiff_enc
-                .write_image::<tiff::encoder::colortype::RGB8>(8, 8, &p2)
-                .unwrap();
-        }
-        std::fs::write(&multi_tiff, tiff_buf.into_inner()).unwrap();
-        let conflict_page2 = dir.path().join(".multi.webpguard-tmp.1");
-        std::fs::create_dir(&conflict_page2).unwrap();
+        // Existing file at temp_path is not truncated thanks to create_new(true)
+        let pre_temp = dir.path().join(".dup.tok-dup.webpguard-tmp.0");
+        std::fs::write(&pre_temp, b"do-not-truncate").unwrap();
+        assert!(write_and_commit_outputs_with_token(
+            dir.path(),
+            "dup",
+            "tok-dup",
+            &[dir.path().join("dup.webp")],
+            std::slice::from_ref(&sample),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&pre_temp).unwrap(), b"do-not-truncate");
+        std::fs::remove_file(&pre_temp).unwrap();
 
-        assert!(convert_and_replace_file(&multi_tiff, 85.0).is_err());
-        assert!(multi_tiff.exists(), "source TIFF must remain on rollback");
+        // Multi-page staging failure on page 1 rolls back page 0's staged temp file
+        let conflict_page2 = dir.path().join(".multi.tok-b.webpguard-tmp.1");
+        std::fs::create_dir(&conflict_page2).unwrap();
+        assert!(write_and_commit_outputs_with_token(
+            dir.path(),
+            "multi",
+            "tok-b",
+            &[
+                dir.path().join("multi_page1.webp"),
+                dir.path().join("multi_page2.webp"),
+            ],
+            &[sample.clone(), sample],
+        )
+        .is_err());
         assert!(
-            !dir.path().join(".multi.webpguard-tmp.0").exists(),
+            !has_temp_files(dir.path()),
             "page 0 temp file must be cleaned up on rollback"
         );
         assert!(!dir.path().join("multi_page1.webp").exists());
@@ -803,7 +988,7 @@ mod tests {
         assert!(convert_and_replace_file(&existing_webp, 85.0).is_err());
         assert_eq!(std::fs::read(&existing_webp).unwrap(), sample);
 
-        // Phase 2 rename failure on second page rolls back first already-renamed output and temps
+        // Phase 2 commit failure on second page rolls back first already-committed output and temps
         let targets = vec![
             dir.path().join("rollback_page1.webp"),
             dir.path()
@@ -814,10 +999,9 @@ mod tests {
         assert!(write_and_commit_outputs(dir.path(), "rollback", &targets, &buffers).is_err());
         assert!(
             !dir.path().join("rollback_page1.webp").exists(),
-            "already renamed page 1 must be rolled back when page 2 rename fails"
+            "already committed page 1 must be rolled back when page 2 commit fails"
         );
-        assert!(!dir.path().join(".rollback.webpguard-tmp.0").exists());
-        assert!(!dir.path().join(".rollback.webpguard-tmp.1").exists());
+        assert!(!has_temp_files(dir.path()));
     }
 
     #[test]
@@ -853,5 +1037,133 @@ mod tests {
                 dir.path().join("doc_page2.webp"),
             ]
         );
+    }
+
+    #[test]
+    fn test_commit_onto_existing_webp_advances_to_suffix_without_overwrite() {
+        let dir = TempDir::new().unwrap();
+        let existing_target = dir.path().join("shoe.webp");
+        let existing_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 original";
+        std::fs::write(&existing_target, existing_bytes).unwrap();
+
+        let new_bytes = encode_static_frame(
+            &StaticFrame {
+                width: 9,
+                height: 7,
+                format: PixelFormat::Rgb8,
+                data: vec![42; 9 * 7 * 3],
+            },
+            85.0,
+        )
+        .unwrap();
+
+        let committed = write_and_commit_outputs(
+            dir.path(),
+            "shoe",
+            &[existing_target.clone()],
+            &[new_bytes.clone()],
+        )
+        .unwrap();
+
+        assert_eq!(committed, vec![dir.path().join("shoe_1.webp")]);
+        assert_eq!(
+            std::fs::read(&existing_target).unwrap(),
+            existing_bytes,
+            "existing shoe.webp must never be overwritten"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("shoe_1.webp")).unwrap(),
+            new_bytes
+        );
+
+        // If desired_target was already suffixed (shoe_1.webp) and also became occupied, advance to shoe_2.webp.
+        let committed_2 = write_and_commit_outputs(
+            dir.path(),
+            "shoe",
+            &[dir.path().join("shoe_1.webp")],
+            std::slice::from_ref(&new_bytes),
+        )
+        .unwrap();
+        assert_eq!(committed_2, vec![dir.path().join("shoe_2.webp")]);
+        assert_eq!(
+            std::fs::read(dir.path().join("shoe_1.webp")).unwrap(),
+            new_bytes
+        );
+    }
+
+    #[test]
+    fn test_concurrent_same_stem_conversions_do_not_collide_or_overwrite() {
+        let dir = TempDir::new().unwrap();
+        let specs = [
+            ("item.png", ImageFormat::Png, 11u32, 7u32),
+            ("item.jpg", ImageFormat::Jpeg, 13, 9),
+            ("item.bmp", ImageFormat::Bmp, 15, 11),
+            ("item.tga", ImageFormat::Tga, 17, 13),
+            ("item.tiff", ImageFormat::Tiff, 19, 15),
+            ("item.qoi", ImageFormat::Qoi, 21, 17),
+        ];
+
+        let mut sources = Vec::new();
+        for (name, fmt, w, h) in specs {
+            let path = dir.path().join(name);
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                w,
+                h,
+                image::Rgb([100, 150, 200]),
+            ))
+            .save_with_format(&path, fmt)
+            .unwrap();
+            sources.push(path);
+        }
+
+        let barrier = std::sync::Barrier::new(sources.len());
+        let results: Vec<ConversionOutcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = sources
+                .iter()
+                .map(|src| {
+                    let b = &barrier;
+                    scope.spawn(move || {
+                        b.wait();
+                        convert_and_replace_file(src, 85.0).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for src in &sources {
+            assert!(!src.exists(), "source {} should be deleted", src.display());
+        }
+
+        let expected_outputs = [
+            dir.path().join("item.webp"),
+            dir.path().join("item_1.webp"),
+            dir.path().join("item_2.webp"),
+            dir.path().join("item_3.webp"),
+            dir.path().join("item_4.webp"),
+            dir.path().join("item_5.webp"),
+        ];
+        let mut actual_outputs: Vec<PathBuf> =
+            results.into_iter().flat_map(|r| r.outputs).collect();
+        actual_outputs.sort();
+        let mut sorted_expected = expected_outputs.to_vec();
+        sorted_expected.sort();
+        assert_eq!(actual_outputs, sorted_expected);
+
+        let mut dims: Vec<(u32, u32)> = expected_outputs
+            .iter()
+            .map(|p| {
+                let bytes = std::fs::read(p).unwrap();
+                assert!(verify_webp_bytes(&bytes));
+                let f = webp::BitstreamFeatures::new(&bytes).unwrap();
+                (f.width(), f.height())
+            })
+            .collect();
+        dims.sort();
+        assert_eq!(
+            dims,
+            vec![(11, 7), (13, 9), (15, 11), (17, 13), (19, 15), (21, 17)]
+        );
+        assert!(!has_temp_files(dir.path()));
     }
 }
