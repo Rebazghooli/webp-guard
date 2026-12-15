@@ -156,6 +156,57 @@ fn pick_watch_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
     dialog.pick_folder()
 }
 
+fn resolve_initial_watch_folder<F>(
+    config: &mut AppConfig,
+    config_file: &Path,
+    logger: &BoundedLogger,
+    stop_signaled: &AtomicBool,
+    pick_fn: F,
+) -> bool
+where
+    F: FnOnce(Option<&Path>) -> Option<PathBuf>,
+{
+    if stop_signaled.load(Ordering::Acquire) {
+        logger.log(
+            "INFO",
+            "startup aborted by stop signal before initial folder check",
+        );
+        return false;
+    }
+
+    let has_valid_folder = config.watch_folder.as_deref().is_some_and(|p| p.is_dir());
+    if has_valid_folder {
+        return true;
+    }
+
+    let picked = pick_fn(config.watch_folder.as_deref());
+    if stop_signaled.load(Ordering::Acquire) {
+        logger.log(
+            "INFO",
+            "startup aborted by stop signal during initial folder selection",
+        );
+        return false;
+    }
+
+    if let Some(picked) = picked {
+        config.watch_folder = Some(picked.clone());
+        if let Err(err) = save_config(config_file, config) {
+            logger.log(
+                "WARN",
+                &format!("failed to save selected watch folder to config: {err:#}"),
+            );
+        }
+        logger.log(
+            "INFO",
+            &format!("initial watched folder selected: {}", picked.display()),
+        );
+    } else {
+        logger.log("INFO", "initial folder selection skipped or canceled");
+    }
+
+    true
+}
+
 fn auto_start_target_exe(paths: &AppPaths) -> anyhow::Result<PathBuf> {
     if paths.install_exe.is_file() {
         Ok(paths.install_exe.clone())
@@ -408,38 +459,9 @@ pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Resu
         }
     };
 
-    let has_valid_folder = config.watch_folder.as_deref().is_some_and(|p| p.is_dir());
-    if !has_valid_folder {
-        if let Some(picked) = pick_watch_folder(config.watch_folder.as_deref()) {
-            config.watch_folder = Some(picked.clone());
-            if let Err(err) = save_config(&paths.config_file, &config) {
-                logger.log(
-                    "WARN",
-                    &format!("failed to save selected watch folder to config: {err:#}"),
-                );
-            }
-            logger.log(
-                "INFO",
-                &format!("initial watched folder selected: {}", picked.display()),
-            );
-        } else {
-            logger.log("INFO", "initial folder selection skipped or canceled");
-        }
-    }
-
-    let targets = RegistryTargets::production();
-    let auto_start_enabled = match is_auto_start_enabled(&targets) {
-        Ok(enabled) => enabled,
-        Err(err) => {
-            logger.log(
-                "WARN",
-                &format!("failed to query Start with Windows state: {err:#}"),
-            );
-            false
-        }
-    };
-
-    // Initialize the thread's Win32 message queue before spawning threads that post to it.
+    // Initialize the thread's Win32 message queue and StopSignal before any modal
+    // first-run dialog so installers/uninstallers never observe a missing stop event
+    // while SingleInstanceGuard is held.
     let mut msg = MSG::default();
     // SAFETY: `msg` is a valid out-pointer; `PM_NOREMOVE` ensures a Win32 message queue exists.
     unsafe {
@@ -493,6 +515,34 @@ pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Resu
         exit_flag: Arc::clone(&stop_monitor_exit),
         handle: Some(stop_thread),
     };
+
+    if !resolve_initial_watch_folder(
+        &mut config,
+        &paths.config_file,
+        &logger,
+        &stop_signaled,
+        pick_watch_folder,
+    ) {
+        stop_monitor_exit.store(true, Ordering::Release);
+        return Ok(());
+    }
+
+    let targets = RegistryTargets::production();
+    let auto_start_enabled = match is_auto_start_enabled(&targets) {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            logger.log(
+                "WARN",
+                &format!("failed to query Start with Windows state: {err:#}"),
+            );
+            false
+        }
+    };
+
+    if stop_signaled.load(Ordering::Acquire) {
+        stop_monitor_exit.store(true, Ordering::Release);
+        return Ok(());
+    }
 
     let status_item = MenuItem::new(format_status_text(&config), false, None);
     let pause_item = MenuItem::new(format_pause_label(config.paused), true, None);
@@ -702,5 +752,68 @@ mod tests {
         assert_eq!(format_pause_label(true), "Resume Watching");
         assert!(build_tray_icon_graphic(false).is_ok());
         assert!(build_tray_icon_graphic(true).is_ok());
+    }
+
+    #[test]
+    fn test_stop_signal_aborts_initial_folder_selection_before_save_config() {
+        let dir = TempDir::new().expect("temp dir");
+        let config_file = dir.path().join("AppData").join("WebPGuard").join("config.json");
+        let log_file = dir.path().join("LocalAppData").join("WebPGuard").join("webp-guard.log");
+        let picked_dir = dir.path().join("ProductImages");
+        std::fs::create_dir_all(&picked_dir).expect("create picked dir");
+
+        let logger = BoundedLogger::new(log_file, 64 * 1024);
+        let stop_signaled = Arc::new(AtomicBool::new(false));
+        let mut config = AppConfig::default();
+
+        let should_continue = resolve_initial_watch_folder(
+            &mut config,
+            &config_file,
+            &logger,
+            &stop_signaled,
+            |_| {
+                stop_signaled.store(true, Ordering::Release);
+                Some(picked_dir.clone())
+            },
+        );
+        assert!(
+            !should_continue,
+            "stop_signaled becoming true during picker must abort startup"
+        );
+        assert!(
+            !config_file.exists(),
+            "config.json must not be saved after stop signal during initial folder picker"
+        );
+        assert!(
+            config.watch_folder.is_none(),
+            "watch_folder must not be committed after abort"
+        );
+
+        let mut picker_called = false;
+        let should_continue_presignaled = resolve_initial_watch_folder(
+            &mut config,
+            &config_file,
+            &logger,
+            &stop_signaled,
+            |_| {
+                picker_called = true;
+                Some(picked_dir.clone())
+            },
+        );
+        assert!(!should_continue_presignaled);
+        assert!(!picker_called, "picker should not open when already signaled");
+        assert!(!config_file.exists());
+
+        stop_signaled.store(false, Ordering::Release);
+        let should_commit = resolve_initial_watch_folder(
+            &mut config,
+            &config_file,
+            &logger,
+            &stop_signaled,
+            |_| Some(picked_dir.clone()),
+        );
+        assert!(should_commit, "unsignaled picker selection should commit");
+        assert_eq!(config.watch_folder.as_deref(), Some(picked_dir.as_path()));
+        assert!(config_file.exists(), "config.json should be saved when not signaled");
     }
 }
