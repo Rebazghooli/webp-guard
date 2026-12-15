@@ -66,6 +66,7 @@ fn contains_path_case_insensitive(reserved: &HashSet<PathBuf>, candidate: &Path)
 
 /// Returns the first non-colliding `.webp` output path in `dir` for `stem`
 /// (optionally suffixed with `_page<n>`), appending `_1`, `_2`, ... if needed.
+#[cfg(test)]
 pub fn next_available_webp_path(dir: &Path, stem: &str, page_number: Option<usize>) -> PathBuf {
     next_available_webp_path_excluding(dir, stem, page_number, &HashSet::new())
 }

@@ -13,9 +13,12 @@ flate2 = "1"
 image = { version = ">=0.25.5, <=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "tga", "pnm", "dds", "ff", "qoi", "exr", "hdr", "rayon"] }
 kamadak-exif = "0.6"
 libwebp-sys = "0.9"
+muda = { version = "0.19", default-features = false }
 notify = "7"
 resvg = "0.45"
+rfd = { version = "0.17", default-features = false }
 tiff = "0.10"
+tray-icon = { version = "0.24", default-features = false }
 webp = { version = "0.3", default-features = false }
 webp-guard-core = { path = "../webp-guard-core" }
 
@@ -26,7 +29,15 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
+
+[build-dependencies]
+webp-guard-core = { path = "../webp-guard-core", default-features = false }
+winresource = "0.1"
 
 [dev-dependencies]
 image = { version = ">=0.25.5, <=0.25.9", default-features = false, features = ["webp"] }

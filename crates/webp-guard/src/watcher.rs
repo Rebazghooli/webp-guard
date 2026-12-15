@@ -282,6 +282,7 @@ where
 
 /// Polls `path` with exponential backoff up to `max_wait` until an exclusive
 /// `share_mode(0)` read-open succeeds and the file is a non-empty regular file.
+#[cfg(test)]
 pub fn wait_until_readable(path: &Path, max_wait: Duration) -> bool {
     matches!(
         wait_until_readable_interruptible(path, max_wait, || false),
@@ -811,6 +812,7 @@ impl WatcherController {
     }
 
     /// Returns whether monitoring is currently paused.
+    #[cfg(test)]
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
