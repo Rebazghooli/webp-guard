@@ -66,7 +66,7 @@ pub fn decode_image_file(path: &Path) -> anyhow::Result<DecodedImage> {
         std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     ensure_not_webp(path, Some(&bytes))?;
 
-    match decode_raster_bytes(&bytes) {
+    match decode_raster_bytes(path, &bytes) {
         RasterOutcome::Decoded(decoded) => Ok(decoded),
         RasterOutcome::MultiFrameFailed(err) => Err(err),
         RasterOutcome::TryWic(primary_err) => match decode_via_wic(path) {
@@ -174,6 +174,16 @@ fn decode_svg(path: &Path) -> anyhow::Result<StaticFrame> {
     })
 }
 
+fn unpremultiply_u8(c: u8, a: u8) -> u8 {
+    let a16 = u16::from(a);
+    ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8
+}
+
+fn unpremultiply_u16(c: u16, a: u16) -> u16 {
+    let a32 = u32::from(a);
+    ((u32::from(c) * 65535 + a32 / 2) / a32).min(65535) as u16
+}
+
 fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(premul.len());
     for px in premul.chunks_exact(4) {
@@ -181,12 +191,12 @@ fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
         match a {
             0 => out.extend_from_slice(&[0, 0, 0, 0]),
             255 => out.extend_from_slice(px),
-            _ => {
-                let a16 = u16::from(a);
-                let half = a16 / 2;
-                let unmul = |c: u8| -> u8 { ((u16::from(c) * 255 + half) / a16).min(255) as u8 };
-                out.extend_from_slice(&[unmul(px[0]), unmul(px[1]), unmul(px[2]), a]);
-            }
+            _ => out.extend_from_slice(&[
+                unpremultiply_u8(px[0], a),
+                unpremultiply_u8(px[1], a),
+                unpremultiply_u8(px[2], a),
+                a,
+            ]),
         }
     }
     out
@@ -202,12 +212,20 @@ fn read_exif_orientation(bytes: &[u8]) -> u16 {
         .unwrap_or(1)
 }
 
-fn decode_raster_bytes(bytes: &[u8]) -> RasterOutcome {
+fn decode_raster_bytes(path: &Path, bytes: &[u8]) -> RasterOutcome {
     let reader = match ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
         Ok(reader) => reader,
-        Err(err) => return RasterOutcome::TryWic(anyhow::Error::new(err).context("failed to sniff image format")),
+        Err(err) => {
+            return RasterOutcome::TryWic(
+                anyhow::Error::new(err).context("failed to sniff image format"),
+            )
+        }
     };
-    let Some(format) = reader.format() else {
+    let Some(format) = reader
+        .format()
+        .or_else(|| ImageFormat::from_path(path).ok())
+        .filter(|fmt| *fmt != ImageFormat::WebP)
+    else {
         return RasterOutcome::TryWic(anyhow::anyhow!("unrecognized raster format"));
     };
     let orientation = read_exif_orientation(bytes);
@@ -355,6 +373,34 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
                 )
             }
         };
+        let planar_config = match decoder.find_tag(TiffTag::PlanarConfiguration) {
+            Ok(Some(val)) => match val.into_u16() {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    return wrap_err(
+                        &pages,
+                        anyhow::Error::new(err).context("invalid TIFF PlanarConfiguration tag"),
+                    )
+                }
+            },
+            Ok(None) => 1,
+            Err(err) => {
+                return wrap_err(
+                    &pages,
+                    anyhow::Error::new(err).context("failed to read TIFF PlanarConfiguration tag"),
+                )
+            }
+        };
+        if planar_config > 1 {
+            return wrap_err(
+                &pages,
+                anyhow::anyhow!("unsupported TIFF PlanarConfiguration = {planar_config}"),
+            );
+        }
+        let extra_samples = match decoder.find_tag(TiffTag::ExtraSamples) {
+            Ok(Some(val)) => val.into_u16_vec().ok(),
+            _ => None,
+        };
         let orientation = decoder
             .find_tag(TiffTag::Orientation)
             .ok()
@@ -371,7 +417,13 @@ fn decode_tiff_pages(bytes: &[u8]) -> RasterOutcome {
             }
         };
 
-        let dynamic = match tiff_result_to_dynamic(width, height, color_type, result) {
+        let dynamic = match tiff_result_to_dynamic(
+            width,
+            height,
+            color_type,
+            extra_samples.as_deref(),
+            result,
+        ) {
             Ok(img) => img,
             Err(err) => return wrap_err(&pages, err),
         };
@@ -402,6 +454,7 @@ fn tiff_result_to_dynamic(
     width: u32,
     height: u32,
     color_type: TiffColorType,
+    extra_samples: Option<&[u16]>,
     result: DecodingResult,
 ) -> anyhow::Result<DynamicImage> {
     let make_err = || anyhow::anyhow!("unsupported TIFF buffer dimensions or format");
@@ -422,12 +475,32 @@ fn tiff_result_to_dynamic(
                 .map(DynamicImage::ImageLuma16)
                 .ok_or_else(make_err)
         }
-        (TiffColorType::GrayA(8), DecodingResult::U8(buf)) => {
+        (
+            TiffColorType::Multiband {
+                bit_depth: 8,
+                num_samples: 2,
+            },
+            DecodingResult::U8(mut buf),
+        ) => {
+            normalize_multiband_gray_alpha(&mut buf, 0, u8::MAX, extra_samples, unpremultiply_u8)?;
             ImageBuffer::<LumaA<u8>, _>::from_raw(width, height, buf)
                 .map(DynamicImage::ImageLumaA8)
                 .ok_or_else(make_err)
         }
-        (TiffColorType::GrayA(16), DecodingResult::U16(buf)) => {
+        (
+            TiffColorType::Multiband {
+                bit_depth: 16,
+                num_samples: 2,
+            },
+            DecodingResult::U16(mut buf),
+        ) => {
+            normalize_multiband_gray_alpha(
+                &mut buf,
+                0,
+                u16::MAX,
+                extra_samples,
+                unpremultiply_u16,
+            )?;
             ImageBuffer::<LumaA<u16>, _>::from_raw(width, height, buf)
                 .map(DynamicImage::ImageLumaA16)
                 .ok_or_else(make_err)
@@ -487,6 +560,30 @@ fn tiff_result_to_dynamic(
                 .ok_or_else(make_err)
         }
         (other, _) => anyhow::bail!("unsupported TIFF color type: {other:?}"),
+    }
+}
+
+fn normalize_multiband_gray_alpha<T: Copy + Eq>(
+    buf: &mut [T],
+    zero: T,
+    opaque: T,
+    extra_samples: Option<&[u16]>,
+    unpremul: impl Fn(T, T) -> T,
+) -> anyhow::Result<()> {
+    match extra_samples {
+        Some([1]) => {
+            for px in buf.chunks_exact_mut(2) {
+                let a = px[1];
+                if a == zero {
+                    px[0] = zero;
+                } else if a != opaque {
+                    px[0] = unpremul(px[0], a);
+                }
+            }
+            Ok(())
+        }
+        Some([2]) => Ok(()),
+        _ => anyhow::bail!("unsupported TIFF multiband 2-sample page without alpha ExtraSamples"),
     }
 }
 
@@ -1162,5 +1259,254 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         assert!(decode_image_file(&path).is_err());
+    }
+
+    struct GrayA8Tiff;
+    impl tiff::encoder::colortype::ColorType for GrayA8Tiff {
+        type Inner = u8;
+        const TIFF_VALUE: tiff::tags::PhotometricInterpretation =
+            tiff::tags::PhotometricInterpretation::BlackIsZero;
+        const BITS_PER_SAMPLE: &'static [u16] = &[8, 8];
+        const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] =
+            &[tiff::tags::SampleFormat::Uint; 2];
+
+        fn horizontal_predict(row: &[Self::Inner], result: &mut Vec<Self::Inner>) {
+            result.extend_from_slice(row);
+        }
+    }
+
+    struct GrayA16Tiff;
+    impl tiff::encoder::colortype::ColorType for GrayA16Tiff {
+        type Inner = u16;
+        const TIFF_VALUE: tiff::tags::PhotometricInterpretation =
+            tiff::tags::PhotometricInterpretation::BlackIsZero;
+        const BITS_PER_SAMPLE: &'static [u16] = &[16, 16];
+        const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] =
+            &[tiff::tags::SampleFormat::Uint; 2];
+
+        fn horizontal_predict(row: &[Self::Inner], result: &mut Vec<Self::Inner>) {
+            result.extend_from_slice(row);
+        }
+    }
+
+    fn write_planar_rgb_page(
+        tiff: &mut tiff::encoder::TiffEncoder<&mut Cursor<Vec<u8>>>,
+        width: u32,
+        height: u32,
+    ) {
+        let mut d = tiff.image_directory().unwrap();
+        let plane_len = (width * height) as usize;
+        let r_plane = vec![255u8; plane_len];
+        let g_plane = vec![128u8; plane_len];
+        let b_plane = vec![64u8; plane_len];
+        let off_r = u32::try_from(d.write_data(&r_plane[..]).unwrap()).unwrap();
+        let off_g = u32::try_from(d.write_data(&g_plane[..]).unwrap()).unwrap();
+        let off_b = u32::try_from(d.write_data(&b_plane[..]).unwrap()).unwrap();
+        let cnt = u32::try_from(plane_len).unwrap();
+
+        d.write_tag(TiffTag::ImageWidth, width).unwrap();
+        d.write_tag(TiffTag::ImageLength, height).unwrap();
+        d.write_tag(TiffTag::BitsPerSample, &[8u16, 8, 8][..])
+            .unwrap();
+        d.write_tag(TiffTag::SamplesPerPixel, 3u16).unwrap();
+        d.write_tag(TiffTag::SampleFormat, &[1u16, 1, 1][..]).unwrap();
+        d.write_tag(TiffTag::PhotometricInterpretation, 2u16)
+            .unwrap();
+        d.write_tag(TiffTag::PlanarConfiguration, 2u16).unwrap();
+        d.write_tag(TiffTag::Compression, 1u16).unwrap();
+        d.write_tag(TiffTag::RowsPerStrip, height).unwrap();
+        d.write_tag(TiffTag::StripOffsets, &[off_r, off_g, off_b][..])
+            .unwrap();
+        d.write_tag(TiffTag::StripByteCounts, &[cnt, cnt, cnt][..])
+            .unwrap();
+        d.finish().unwrap();
+    }
+
+    #[test]
+    fn test_rejects_planar_tiff_configuration_2() {
+        let mut single_buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut single_buf).unwrap();
+            write_planar_rgb_page(&mut tiff, 4, 4);
+        }
+        let single_bytes = single_buf.into_inner();
+        match decode_tiff_pages(&single_bytes) {
+            RasterOutcome::TryWic(err) => {
+                assert!(
+                    err.to_string().contains("PlanarConfiguration"),
+                    "expected PlanarConfiguration error, got: {err:#}"
+                );
+            }
+            other => panic!(
+                "expected page-0 PlanarConfiguration=2 TIFF to return TryWic, got {}",
+                match other {
+                    RasterOutcome::Decoded(_) => "Decoded",
+                    RasterOutcome::TryWic(_) => "TryWic",
+                    RasterOutcome::MultiFrameFailed(_) => "MultiFrameFailed",
+                }
+            ),
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("planar_page2.tiff");
+        let mut multi_buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut multi_buf).unwrap();
+            let page1 = vec![200u8; 4 * 4 * 3];
+            tiff.write_image::<tiff::encoder::colortype::RGB8>(4, 4, &page1)
+                .unwrap();
+            write_planar_rgb_page(&mut tiff, 4, 4);
+        }
+        std::fs::write(&path, multi_buf.into_inner()).unwrap();
+
+        let err = decode_image_file(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("PlanarConfiguration"),
+            "expected PlanarConfiguration error on page 2, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_decodes_multipage_tiff_with_multiband_gray_alpha_and_orientation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("multiband_oriented.tiff");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+
+            // Page 0: 6x4 RGB8 (normal orientation)
+            let page1 = vec![200u8; 6 * 4 * 3];
+            tiff.write_image::<tiff::encoder::colortype::RGB8>(6, 4, &page1)
+                .unwrap();
+
+            // Page 1: 3x2 8-bit Gray+Alpha (ExtraSamples=[2] unassociated) + Orientation=6 (90 deg CW -> 2x3)
+            let mut page2 = tiff.new_image::<GrayA8Tiff>(3, 2).unwrap();
+            page2
+                .encoder()
+                .write_tag(TiffTag::ExtraSamples, &[2u16][..])
+                .unwrap();
+            page2.encoder().write_tag(TiffTag::Orientation, 6u16).unwrap();
+            // (0,0)=[10,255], (1,0)=[20,255], (2,0)=[30,255], (0,1)=[40,128], (1,1)=[50,255], (2,1)=[60,255]
+            let ga8 = vec![10, 255, 20, 255, 30, 255, 40, 128, 50, 255, 60, 255];
+            page2.write_data(&ga8).unwrap();
+
+            // Page 2: 2x2 16-bit Gray+Alpha (ExtraSamples=[1] associated/premultiplied)
+            let mut page3 = tiff.new_image::<GrayA16Tiff>(2, 2).unwrap();
+            page3
+                .encoder()
+                .write_tag(TiffTag::ExtraSamples, &[1u16][..])
+                .unwrap();
+            // premul ~(128<<8, 128<<8) => unpremultiplied gray ~255, alpha ~128
+            let ga16 = vec![32768u16, 32768, 65535, 65535, 0, 65535, 0, 0];
+            page3.write_data(&ga16).unwrap();
+        }
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        match decode_image_file(&path).unwrap() {
+            DecodedImage::MultiPage(pages) => {
+                assert_eq!(pages.len(), 3);
+                assert_eq!((pages[0].width, pages[0].height), (6, 4));
+                assert_eq!(pages[0].format, PixelFormat::Rgb8);
+
+                // Page 1 rotated 90 CW from 3x2 -> 2x3; (0,1)=[40,128] moves to top-left (0,0)
+                assert_eq!((pages[1].width, pages[1].height), (2, 3));
+                assert_eq!(pages[1].format, PixelFormat::Rgba8);
+                assert_eq!(&pages[1].data[0..4], &[40, 40, 40, 128]);
+
+                // Page 2 unpremultiplied 16-bit -> 8-bit RGBA8
+                assert_eq!((pages[2].width, pages[2].height), (2, 2));
+                assert_eq!(pages[2].format, PixelFormat::Rgba8);
+                assert!(pages[2].data[0] >= 250, "expected unpremultiplied luma, got {}", pages[2].data[0]);
+                assert!(pages[2].data[3] > 100 && pages[2].data[3] < 160);
+            }
+            other => panic!("expected MultiPage, got {other:?}"),
+        }
+
+        // Multiband 2-sample WITHOUT ExtraSamples=1|2 must not be treated as alpha on multi-page TIFF
+        let invalid_path = dir.path().join("multiband_no_extra.tiff");
+        let mut bad_buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut bad_buf).unwrap();
+            let page1 = vec![200u8; 4 * 4 * 3];
+            tiff.write_image::<tiff::encoder::colortype::RGB8>(4, 4, &page1)
+                .unwrap();
+            let mut page2 = tiff.new_image::<GrayA8Tiff>(2, 2).unwrap();
+            page2
+                .encoder()
+                .write_tag(TiffTag::ExtraSamples, &[0u16][..])
+                .unwrap();
+            page2.write_data(&[10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+        }
+        std::fs::write(&invalid_path, bad_buf.into_inner()).unwrap();
+        assert!(decode_image_file(&invalid_path).is_err());
+    }
+
+    #[test]
+    fn test_decodes_1bit_gray_tiff() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("mono.tiff");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut tiff = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+            let mut d = tiff.image_directory().unwrap();
+            // 9x3 1-bit monochrome: row 0 = 10000000 1..., row 1 = 00000000 0..., row 2 = 11111111 1...
+            let packed = [0b1000_0000u8, 0b1000_0000, 0x00, 0x00, 0xFF, 0b1000_0000];
+            let offset = d.write_data(&packed[..]).unwrap();
+            d.write_tag(TiffTag::ImageWidth, 9u32).unwrap();
+            d.write_tag(TiffTag::ImageLength, 3u32).unwrap();
+            d.write_tag(TiffTag::BitsPerSample, &[1u16][..]).unwrap();
+            d.write_tag(TiffTag::SamplesPerPixel, 1u16).unwrap();
+            d.write_tag(TiffTag::SampleFormat, &[1u16][..]).unwrap();
+            d.write_tag(TiffTag::PhotometricInterpretation, 1u16)
+                .unwrap();
+            d.write_tag(TiffTag::Compression, 1u16).unwrap();
+            d.write_tag(TiffTag::RowsPerStrip, 3u32).unwrap();
+            d.write_tag(TiffTag::StripOffsets, &[u32::try_from(offset).unwrap()][..])
+                .unwrap();
+            d.write_tag(
+                TiffTag::StripByteCounts,
+                &[u32::try_from(packed.len()).unwrap()][..],
+            )
+            .unwrap();
+            d.finish().unwrap();
+        }
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        match decode_image_file(&path).unwrap() {
+            DecodedImage::Static(frame) => {
+                assert_eq!(frame.width, 9);
+                assert_eq!(frame.height, 3);
+                assert_eq!(frame.format, PixelFormat::Rgb8);
+                assert_eq!(&frame.data[0..3], &[255, 255, 255]); // (0,0) = 1
+                assert_eq!(&frame.data[3..6], &[0, 0, 0]); // (1,0) = 0
+                let idx_8_0 = (8 * 3) as usize;
+                assert_eq!(&frame.data[idx_8_0..idx_8_0 + 3], &[255, 255, 255]); // (8,0) = 1
+                let idx_0_1 = (9 * 3) as usize;
+                assert_eq!(&frame.data[idx_0_1..idx_0_1 + 3], &[0, 0, 0]); // (0,1) = 0
+            }
+            other => panic!("expected Static 1-bit TIFF, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_decodes_tga_by_extension_fallback() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sprite.tga");
+        let mut img = RgbaImage::from_pixel(11, 7, Rgba([20, 40, 60, 255]));
+        img.put_pixel(4, 2, Rgba([200, 100, 50, 140]));
+        DynamicImage::ImageRgba8(img)
+            .save_with_format(&path, ImageFormat::Tga)
+            .unwrap();
+
+        match decode_image_file(&path).unwrap() {
+            DecodedImage::Static(frame) => {
+                assert_eq!(frame.width, 11);
+                assert_eq!(frame.height, 7);
+                assert_eq!(frame.format, PixelFormat::Rgba8);
+                let idx = ((2 * 11 + 4) * 4) as usize;
+                assert_eq!(&frame.data[idx..idx + 4], &[200, 100, 50, 140]);
+            }
+            other => panic!("expected Static TGA, got {other:?}"),
+        }
     }
 }
