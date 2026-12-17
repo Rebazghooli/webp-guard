@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="WebPGuard Banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="45%" stop-color="#0f1f2e"/>
+      <stop offset="100%" stop-color="#0a2e26"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="22%" cy="30%" r="45%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="82%" cy="70%" r="48%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="badgeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="arrowGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="340" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="340" rx="22" fill="url(#glow1)"/>
+  <rect width="1200" height="340" rx="22" fill="url(#glow2)"/>
+  <rect x="1.5" y="1.5" width="1197" height="337" rx="20.5" fill="none" stroke="#1f3b4d" stroke-width="1.5"/>
+
+  <!-- Subtle grid dots -->
+  <g fill="#ffffff" opacity="0.06">
+    <circle cx="80" cy="50" r="2"/><circle cx="140" cy="50" r="2"/><circle cx="200" cy="50" r="2"/>
+    <circle cx="80" cy="110" r="2"/><circle cx="140" cy="110" r="2"/><circle cx="200" cy="110" r="2"/>
+    <circle cx="1000" cy="230" r="2"/><circle cx="1060" cy="230" r="2"/><circle cx="1120" cy="230" r="2"/>
+    <circle cx="1000" cy="290" r="2"/><circle cx="1060" cy="290" r="2"/><circle cx="1120" cy="290" r="2"/>
+  </g>
+
+  <!-- App Icon Badge -->
+  <g transform="translate(88, 92)" filter="url(#shadow)">
+    <rect width="136" height="136" rx="34" fill="url(#badgeGrad)"/>
+    <rect x="4" y="4" width="128" height="128" rx="30" fill="none" stroke="#a7f3d0" stroke-opacity="0.35" stroke-width="2"/>
+    <path d="M29 42 L45 96 L56 96 L68 58 L80 96 L91 96 L107 42 L95 42 L85 78 L73 42 L63 42 L51 78 L41 42 Z" fill="#ffffff"/>
+    <circle cx="112" cy="24" r="9" fill="#fef08a"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="260" y="138" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" fill="#ffffff" letter-spacing="-1">WebP<tspan fill="#34d399">Guard</tspan></text>
+  <text x="262" y="178" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="21" font-weight="500" fill="#cbd5e1">Zero-effort System Tray folder watcher for instant WebP conversion</text>
+
+  <!-- Format Conversion Pills -->
+  <g transform="translate(260, 210)" font-family="Consolas, Menlo, monospace" font-size="14" font-weight="700">
+    <rect x="0" y="0" width="60" height="32" rx="9" fill="#1e293b" stroke="#f43f5e" stroke-width="1.5"/>
+    <text x="30" y="21" text-anchor="middle" fill="#fda4af">PNG</text>
+
+    <rect x="70" y="0" width="60" height="32" rx="9" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="100" y="21" text-anchor="middle" fill="#fcd34d">JPG</text>
+
+    <rect x="140" y="0" width="60" height="32" rx="9" fill="#1e293b" stroke="#a855f7" stroke-width="1.5"/>
+    <text x="170" y="21" text-anchor="middle" fill="#d8b4fe">SVG</text>
+
+    <rect x="210" y="0" width="66" height="32" rx="9" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="243" y="21" text-anchor="middle" fill="#7dd3fc">HEIC</text>
+
+    <rect x="286" y="0" width="66" height="32" rx="9" fill="#1e293b" stroke="#ec4899" stroke-width="1.5"/>
+    <text x="319" y="21" text-anchor="middle" fill="#f9a8d4">TIFF</text>
+
+    <rect x="362" y="0" width="58" height="32" rx="9" fill="#1e293b" stroke="#fb923c" stroke-width="1.5"/>
+    <text x="391" y="21" text-anchor="middle" fill="#fdba74">GIF</text>
+
+    <!-- Arrow -->
+    <path d="M438 16 L486 16 M476 8 L488 16 L476 24" stroke="url(#arrowGrad)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+
+    <!-- Output WebP Pill -->
+    <rect x="504" y="-3" width="118" height="38" rx="12" fill="url(#badgeGrad)" filter="url(#shadow)"/>
+    <text x="563" y="21" text-anchor="middle" font-size="16" fill="#052e16">.WEBP 85%</text>
+  </g>
+
+  <!-- Bottom Feature Strip -->
+  <g transform="translate(262, 276)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#94a3b8">
+    <text x="0" y="0">⚡ Built in Rust</text>
+    <text x="140" y="0">📐 Original Dimensions</text>
+    <text x="330" y="0">🛡️ Atomic Safe Delete</text>
+    <text x="520" y="0">🖥️ Win · Mac · Linux</text>
+  </g>
+</svg>

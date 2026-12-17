@@ -1,61 +1,110 @@
 <div align="center">
 
-# WebPGuard
+<img src="assets/banner.svg" alt="WebPGuard Banner" width="100%" />
 
-**Lightweight, fast System Tray folder watcher that automatically converts newly saved images to WebP and permanently deletes originals.**
+<br/><br/>
 
-**English** | [فارسی](README.fa.md) | [简体中文](README.zh-CN.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/Rebazghooli/webp-guard/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=CI&color=22c55e)](https://github.com/Rebazghooli/webp-guard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Rebazghooli/webp-guard?style=for-the-badge&logo=github&logoColor=white&color=10b981&label=Release)](https://github.com/Rebazghooli/webp-guard/releases)
+[![Windows](https://img.shields.io/badge/Windows-x86__64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](#-installation)
+[![macOS](https://img.shields.io/badge/macOS-Universal%20App-111827?style=for-the-badge&logo=apple&logoColor=white)](#-installation)
+[![Linux](https://img.shields.io/badge/Linux-GTK3%20%2F%20DEB-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#-installation)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?style=for-the-badge&logo=rust&logoColor=black)](#-building-from-source)
+[![License](https://img.shields.io/badge/License-MIT-3b82f6?style=for-the-badge)](LICENSE)
+
+<br/>
+
+**English** &nbsp;•&nbsp; [🇮🇷 فارسی (Persian)](README.fa.md) &nbsp;•&nbsp; [🇨🇳 简体中文 (Chinese)](README.zh-CN.md)
+
+<br/>
+
+> **Drop any image into your product folder — get a web-ready `.webp` in milliseconds, keep exact pixel dimensions, and auto-clean the original safely.**
 
 </div>
 
 ---
 
-## Why WebPGuard?
+## ✨ Why WebPGuard?
 
-If you manage product photos for an e-commerce store or regularly export images for the web, manually converting every PNG, JPEG, TIFF, SVG, or HEIC to WebP gets tedious quickly. **WebPGuard** sits quietly in your System Tray (Windows, macOS, and Linux) and watches your chosen folder:
+Managing product images for an online store or website shouldn't mean opening Photoshop or running CLI commands for every single export. **WebPGuard** lives quietly in your **System Tray** (Windows, macOS, and Linux) and guards your chosen folder around the clock:
 
-1. You save, export, or move an image into the watched folder.
-2. WebPGuard waits until the file write finishes, decodes the image (preserving **exact original pixel width & height** and applying EXIF orientation), and encodes it to **WebP** (quality `85%`, preserving alpha transparency).
-3. After verifying the `.webp` output on disk, WebPGuard **permanently deletes** the original source file.
+| ⚡ Zero Friction | 📐 Exact Pixel Dimensions | 🛡️ Anti-Data-Loss Safety |
+| :--- | :--- | :--- |
+| Native Rust binary with **~0% idle CPU**, no console window, and instant startup at login. | **Never resizes or crops.** Automatically applies EXIF orientation so phone/camera shots stay upright. | Permanently deletes the source **only after** atomic temp-write, `sync_all()`, and `RIFF....WEBP` header verification. |
 
----
-
-## Features
-
-- **Preserves original dimensions:** Never resizes or crops your images.
-- **Broad format support:**
-  - **Raster:** JPEG/JPG, PNG (including APNG -> animated WebP), GIF (animated GIF -> animated WebP), BMP, TIFF (multi-page TIFF -> `_page1.webp`, `_page2.webp`, ...), ICO, TGA, PNM, DDS, Farbfeld, QOI, OpenEXR, HDR.
-  - **Vector:** SVG / SVGZ rasterized cleanly at intrinsic dimensions.
-  - **OS native fallback:** HEIC/HEIF, AVIF, JXR, and camera RAW via Windows WIC (Windows), `sips` (macOS), or `heif-convert` (Linux).
-- **Safe by design:**
-  - **New files only:** Pre-existing files in the folder before WebPGuard starts are never touched—even if renamed or moved inside the folder.
-  - **True Pause mode:** Files added while **Paused** are completely ignored (even after resuming).
-  - **Collision-safe naming:** Never silently overwrites an existing `.webp` file; appends `_1`, `_2`, etc.
-  - **Atomic verification:** Only permanently deletes the original after the `.webp` file is written, synced, and verified with a valid `RIFF....WEBP` header.
-  - **Ignores non-images & temp files:** `.webp`, `.tmp`, `.crdownload`, `.part`, `desktop.ini`, `Thumbs.db`, and unsupported files are never deleted.
-- **Lightweight & native:** Written in Rust with minimal memory/CPU overhead and no Python/Node/ImageMagick runtime required.
+| ⏸️ True Pause Mode | 🆕 New Files Only | 🚫 Zero Overwrites |
+| :--- | :--- | :--- |
+| Files dropped while **Paused** are ignored forever—never queued or converted on Resume. | Pre-existing files in your folder stay untouched, even if renamed or moved internally. | Name collisions automatically become `photo_1.webp`, `photo_2.webp` instead of overwriting. |
 
 ---
 
-## Installation
+## 🔄 How It Works
 
-Download the latest release for your OS from the **[Releases](../../releases)** page:
-
-- **Windows:** Run `WebPGuardSetup-windows-x86_64.exe` (installs per-user to `%LocalAppData%\Programs\WebPGuard`, adds Start Menu shortcut, auto-start, and standard Windows Uninstall support).
-- **macOS:** Open `WebPGuard-macos.dmg` and drag `WebPGuard.app` to Applications.
-- **Linux:** Install `webp-guard_0.1.0_amd64.deb` (`sudo apt install ./webp-guard_0.1.0_amd64.deb`) or extract `WebPGuard-linux-x86_64.tar.gz` (requires GTK3 & AppIndicator runtime libraries: `libgtk-3-0`, `libayatana-appindicator3-1`).
-
-On first launch, WebPGuard opens a folder picker so you can choose your product images folder once.
+```mermaid
+flowchart LR
+    A["📁 Drop Image\n(PNG / JPG / SVG / HEIC / TIFF / GIF...)"] --> B{"⏸️ Paused or\nPre-existing File ID?"}
+    B -- "Yes" --> Z["🙈 Ignore & Leave Untouched"]
+    B -- "No" --> C["⏳ Wait for Writer Lock Release\n(Photoshop / Browser Export)"]
+    C --> D["🎨 Decode & Fix EXIF Orientation\n(image · resvg · WIC / sips)"]
+    D --> E["⚡ Encode WebP 85%\n(Keep Exact Width × Height + Alpha)"]
+    E --> F["💾 Atomic Temp Write\n+ RIFF/WEBP Verify"]
+    F -- "Verified ✅" --> G["🗑️ Permanently Delete Original"]
+    F -- "Failed ❌" --> Z
+```
 
 ---
 
-## Building from Source
+## 🎨 Supported Image Formats
 
-Requires **Rust 1.85+** (and Visual Studio C++ Build Tools on Windows; `libgtk-3-dev libayatana-appindicator3-dev libxdo-dev` on Debian/Ubuntu Linux).
+| Category | Formats Supported | Behavior |
+| :--- | :--- | :--- |
+| **Standard Raster** | `JPEG`, `JPG`, `PNG`, `BMP`, `ICO`, `TGA`, `PNM`, `DDS`, `Farbfeld`, `QOI`, `OpenEXR`, `HDR` | Content-sniffed (even misnamed files like PNG saved as `.jpg`) → Static `.webp` |
+| **Animations** | `Animated GIF`, `APNG` | Preserves all frames & delays → **Animated `.webp`** |
+| **Multi-Page** | `Multi-page TIFF` (including palette, multiband gray+alpha) | Splits safely → `<name>_page1.webp`, `<name>_page2.webp`, ... |
+| **Vector Graphics** | `SVG`, `SVGZ` | Rasterized cleanly at intrinsic dimensions with alpha → `.webp` |
+| **OS Native Codecs** | `HEIC`, `HEIF`, `AVIF`, `JXR`, Camera `RAW` (`DNG`, `CR2`, `NEF`, `ARW`) | Decoded via **Windows WIC**, **macOS `sips`**, or **Linux `heif-convert`** |
+| **Safely Skipped** | `.webp`, `.tmp`, `.crdownload`, `.part`, `desktop.ini`, `Thumbs.db`, non-images | Never re-encoded, never deleted |
+
+---
+
+## 📦 Installation
+
+Download the latest release for your platform from **[GitHub Releases](https://github.com/Rebazghooli/webp-guard/releases/latest)**:
+
+| OS | Package | Install Notes |
+| :--- | :--- | :--- |
+| 🪟 **Windows** | `WebPGuardSetup-windows-x86_64.exe` | One-click per-user installer (`%LocalAppData%\Programs\WebPGuard`), Start Menu shortcut, auto-start, and Apps & Features uninstaller (`--uninstall`). |
+| 🍎 **macOS** | `WebPGuard-macos.dmg` | Drag `WebPGuard.app` to Applications. Runs purely in the menu bar (`LSUIElement`, no Dock icon). |
+| 🐧 **Linux** | `webp-guard_0.1.0_amd64.deb` / `.tar.gz` | Install via `sudo apt install ./webp-guard_0.1.0_amd64.deb` (requires `libgtk-3-0`, `libayatana-appindicator3-1`). |
+
+On first launch, a native folder picker opens so you can select your product images folder once.
+
+---
+
+## 🖱️ System Tray Menu
+
+Right-click the **WebPGuard** tray icon anytime:
+
+- **Status:** `Active: <folder>` / `Paused` / `No folder selected`
+- **Pause Watching / Resume Watching** *(swaps tray badge green ↔ amber)*
+- **Change Watched Folder...** *(switches folder & resets File-ID baseline)*
+- **Open Watched Folder**
+- **Start with Windows / Start at Login**
+- **Open Log File** *(bounded rotating log)*
+- **Exit**
+
+---
+
+## 🛠️ Building from Source
+
+Requires **Rust 1.85+** (plus Visual Studio C++ Build Tools on Windows; `libgtk-3-dev libayatana-appindicator3-dev libxdo-dev` on Debian/Ubuntu Linux).
 
 ```bash
-# Run all tests
+# Run full workspace test suite
 cargo test --workspace
+
+# Lint with zero warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Build main application
 cargo build --release -p webp-guard
@@ -66,6 +115,8 @@ cargo build --release -p webp-guard-setup
 
 ---
 
-## License
+<div align="center">
 
-Released under the [MIT License](LICENSE).
+Released under the **[MIT License](LICENSE)** • Made with ❤️ in Rust
+
+</div>

@@ -2,73 +2,125 @@
 
 <div align="center">
 
-# WebPGuard
+<img src="assets/banner.svg" alt="WebPGuard Banner" width="100%" />
 
-**نگهبان سبک و سریع پوشه در کنار ساعت (System Tray) برای تبدیل خودکار تصاویر جدید به WebP و حذف دائمی فایل قبلی**
+<br/><br/>
 
-[English](README.md) | **فارسی** | [简体中文](README.zh-CN.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/Rebazghooli/webp-guard/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=CI&color=22c55e)](https://github.com/Rebazghooli/webp-guard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Rebazghooli/webp-guard?style=for-the-badge&logo=github&logoColor=white&color=10b981&label=Release)](https://github.com/Rebazghooli/webp-guard/releases)
+[![Windows](https://img.shields.io/badge/Windows-x86__64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](#-نصب-و-اجرا)
+[![macOS](https://img.shields.io/badge/macOS-Universal%20App-111827?style=for-the-badge&logo=apple&logoColor=white)](#-نصب-و-اجرا)
+[![Linux](https://img.shields.io/badge/Linux-GTK3%20%2F%20DEB-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#-نصب-و-اجرا)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?style=for-the-badge&logo=rust&logoColor=black)](#-کامپایل-از-سورس)
+[![License](https://img.shields.io/badge/License-MIT-3b82f6?style=for-the-badge)](LICENSE)
+
+<br/>
+
+[🇺🇸 English](README.md) &nbsp;•&nbsp; **🇮🇷 فارسی** &nbsp;•&nbsp; [🇨🇳 简体中文](README.zh-CN.md)
+
+<br/>
+
+> **هر عکسی را در پوشه محصولاتتان بیندازید — در کسری از ثانیه بدون تغییر ابعاد تبدیل به `.webp` شود و فایل قبلی به‌صورت ایمن و دائمی پاک شود.**
 
 </div>
 
 ---
 
-## WebPGuard چیست؟
+## ✨ چرا WebPGuard؟
 
-اگر برای سایت فروشگاهی یا وب‌سایت خود مرتب عکس‌های محصولات را با فرمت‌های مختلف (`JPG`، `PNG`، `SVG`، `TIFF`، `GIF`، `HEIC` و...) داخل یک پوشه ذخیره می‌کنید، **WebPGuard** تمام کار تبدیل و پاک‌سازی را به‌صورت خودکار و در پس‌زمینه (روی **Windows**، **macOS** و **Linux**) انجام می‌دهد:
+اگر تصاویر محصولات فروشگاه اینترنتی یا وب‌سایتتان را مدام خروجی می‌گیرید، تبدیل دستی تک‌تک عکس‌ها به WebP وقت‌گیر است. **WebPGuard** بی‌صدا کنار ساعت سیستم (**Windows**، **macOS** و **Linux**) می‌نشیند و مراقب پوشه شماست:
 
-1. هر عکسی را با هر فرمتی داخل پوشه محصولات ذخیره یا منتقل می‌کنید.
-2. برنامه صبر می‌کند تا ذخیره فایل کامل شود، تصویر را **بدون هیچ تغییری در ابعاد اصلی (Width × Height)** و با اصلاح خودکار چرخش EXIF به **WebP** (کیفیت `85%` و با حفظ شفافیت PNG/SVG) تبدیل می‌کند.
-3. پس از اطمینان از ساخته شدن و سلامت فایل `.webp` روی دیسک، فایل اصلی را **به‌صورت دائمی (Permanent Delete)** پاک می‌کند.
+| ⚡ کاملاً سبک و بی‌دردسر | 📐 حفظ دقیق ابعاد اصلی | 🛡️ ایمنی صددرصدی در حذف |
+| :--- | :--- | :--- |
+| نوشته‌شده با Rust؛ مصرف CPU در بیکاری **نزدیک به ۰٪**، بدون پنجره سیاه CMD و با اجرای خودکار. | **هرگز تغییر سایز یا برش نمی‌دهد.** چرخش EXIF عکس‌های موبایل را خودکار اصلاح می‌کند. | فایل مبدأ **فقط پس از** نوشتن اتمیک، `sync_all()` و تایید هدر `RIFF....WEBP` دائماً پاک می‌شود. |
 
----
-
-## ویژگی‌های کلیدی
-
-- **حفظ دقیق ابعاد اصلی تصویر:** هیچ تغییر سایز یا برشی روی عکس انجام نمی‌شود.
-- **پشتیبانی از همه فرمت‌ها:**
-  - **تصاویر پیکسلی:** `JPEG/JPG`، `PNG` (و `APNG` متحرک به WebP متحرک)، `GIF` (متحرک به WebP متحرک)، `BMP`، `TIFF` (فایل‌های چندصفحه‌ای به `_page1.webp`، `_page2.webp` و...)، `ICO`، `TGA`، `PNM`، `DDS`، `Farbfeld`، `QOI`، `OpenEXR`، `HDR`.
-  - **تصاویر وکتوری:** تبدیل `SVG` و `SVGZ` با وضوح کامل.
-  - **فرمت‌های بومی سیستم‌عامل:** پشتیبانی از `HEIC/HEIF`، `AVIF` و RAW از طریق `WIC` در ویندوز، `sips` در مک و `heif-convert` در لینوکس.
-- **طراحی ایمن در برابر حذف ناخواسته:**
-  - **فقط فایل‌های جدید:** عکس‌هایی که از قبل داخل پوشه بوده‌اند حتی با تغییر نام یا جابه‌جایی درون پوشه دست‌نخورده می‌مانند.
-  - **Pause واقعی:** در حالت Pause، فایل‌های جدید کاملاً نادیده گرفته می‌شوند و بعد از Resume هم تبدیل/حذف نمی‌شوند.
-  - **جلوگیری از بازنویسی:** در صورت هم‌نامی فایل خروجی، به‌جای جایگزینی، پسوند `_1`، `_2` و... اضافه می‌شود.
-  - **تایید قبل از حذف:** فایل اصلی فقط بعد از نوشته‌شدن کامل و بررسی هدر `RIFF....WEBP` پاک می‌شود؛ فایل‌های غیرتصویری، فایل‌های موقت مرورگر/فتوشاپ و فایل‌های `.webp` موجود هرگز پاک نمی‌شوند.
-- **سبک و مستقل:** ساخته‌شده با زبان **Rust**؛ بدون نیاز به نصب Python، Node.js یا ابزارهای جانبی و بدون باز شدن پنجره سیاه CMD.
+| ⏸️ حالت Pause واقعی | 🆕 فقط فایل‌های جدید | 🚫 بدون جایگزینی ناخواسته |
+| :--- | :--- | :--- |
+| فایل‌هایی که در زمان Pause ذخیره شوند برای همیشه نادیده گرفته می‌شوند (حتی بعد از Resume). | عکس‌های قدیمی پوشه حتی با تغییر نام یا جابه‌جایی درون پوشه دست‌نخورده می‌مانند. | در صورت هم‌نامی، به‌جای پاک کردن عکس قبلی، پسوند `_1.webp`، `_2.webp` می‌گیرد. |
 
 ---
 
-## نصب و اجرا
+## 🔄 چرخه هوشمند تبدیل
 
-آخرین نسخه مخصوص سیستم‌عامل خودتان را از صفحه **[Releases](../../releases)** دانلود کنید:
+```mermaid
+flowchart LR
+    A["📁 ورود عکس جدید\n(PNG / JPG / SVG / HEIC / TIFF / GIF...)"] --> B{"⏸️ حالت Pause یا\nفایل قدیمی؟"}
+    B -- "بله" --> Z["🙈 نادیده گرفتن و حفظ فایل"]
+    B -- "خیر" --> C["⏳ انتظار تا آزاد شدن قفل فایل\n(فتوشاپ / مرورگر)"]
+    C --> D["🎨 رمزگشایی و اصلاح چرخش EXIF\n(image · resvg · WIC / sips)"]
+    D --> E["⚡ ساخت WebP با کیفیت 85%\n(حفظ دقیق ابعاد + شفافیت)"]
+    E --> F["💾 ذخیره اتمیک موقت\n+ تایید هدر RIFF/WEBP"]
+    F -- "تایید شد ✅" --> G["🗑️ حذف دائمی فایل اصلی"]
+    F -- "خطا داد ❌" --> Z
+```
 
-- **Windows:** فایل `WebPGuardSetup-windows-x86_64.exe` را اجرا کنید (نصاب مستقل بدون نیاز به دسترسی ادمین؛ همراه با شورتکات منوی استارت، اجرای خودکار هنگام روشن شدن ویندوز و Uninstall استاندارد در Control Panel).
-- **macOS:** فایل `WebPGuard-macos.dmg` را باز کرده و `WebPGuard.app` را داخل Applications بکشید.
-- **Linux:** بسته `webp-guard_0.1.0_amd64.deb` را نصب کنید یا آرشیو `WebPGuard-linux-x86_64.tar.gz` را استخراج نمایید.
+---
+
+## 🎨 فرمت‌های پشتیبانی‌شده
+
+| دسته | فرمت‌ها | خروجی |
+| :--- | :--- | :--- |
+| **تصاویر پیکسلی** | `JPEG`, `JPG`, `PNG`, `BMP`, `ICO`, `TGA`, `PNM`, `DDS`, `Farbfeld`, `QOI`, `OpenEXR`, `HDR` | تشخیص از محتوای فایل (حتی با پسوند اشتباه) ← `.webp` با کیفیت ۸۵٪ |
+| **تصاویر متحرک** | `Animated GIF`, `APNG` | حفظ همه فریم‌ها و زمان‌بندی ← **WebP متحرک** |
+| **اسناد چندصفحه‌ای** | `Multi-page TIFF` (شامل پالت و Gray+Alpha) | تفکیک امن صفحات ← `<name>_page1.webp`, `<name>_page2.webp` |
+| **تصاویر وکتوری** | `SVG`, `SVGZ` | رندر شفاف با ابعاد اصلی ← `.webp` |
+| **کدک‌های بومی سیستم** | `HEIC`, `HEIF`, `AVIF`, `JXR`, فرمت‌های `RAW` دوربین | رمزگشایی از طریق **Windows WIC**، **macOS `sips`** یا **`heif-convert` لینوکس** |
+| **فایل‌های امن (نادیده‌گرفته‌شده)** | `.webp`, `.tmp`, `.crdownload`, `.part`, `desktop.ini`, `Thumbs.db` | هرگز دوباره تبدیل یا پاک نمی‌شوند |
+
+---
+
+## 📦 نصب و اجرا
+
+آخرین نسخه سیستم‌عامل خودتان را از **[صفحه Releases](https://github.com/Rebazghooli/webp-guard/releases/latest)** دانلود کنید:
+
+| سیستم‌عامل | فایل دانلودی | توضیحات نصب |
+| :--- | :--- | :--- |
+| 🪟 **Windows** | `WebPGuardSetup-windows-x86_64.exe` | نصاب تک‌کلیکی بدون نیاز به ادمین (`%LocalAppData%\Programs\WebPGuard`)، شورتکات منوی استارت، اجرای خودکار و Uninstall استاندارد. |
+| 🍎 **macOS** | `WebPGuard-macos.dmg` | فایل `WebPGuard.app` را داخل Applications بکشید. فقط در نوار منوی بالا اجرا می‌شود (بدون آیکون Dock). |
+| 🐧 **Linux** | `webp-guard_0.1.0_amd64.deb` / `.tar.gz` | نصب با `sudo apt install ./webp-guard_0.1.0_amd64.deb` (نیازمند `libgtk-3-0` و `libayatana-appindicator3-1`). |
 
 در اولین اجرا، پنجره انتخاب پوشه باز می‌شود تا پوشه تصاویر محصولاتتان را یک بار انتخاب کنید.
 
 ---
 
-## کامپایل از سورس
+## 🖱️ منوی آیکون کنار ساعت (System Tray)
 
-نیاز به **Rust 1.85+** دارد (در ویندوز همراه با Visual Studio C++ Build Tools و در لینوکس دبیان/اوبونتو همراه با `libgtk-3-dev libayatana-appindicator3-dev libxdo-dev`).
+با راست‌کلیک روی آیکون **WebPGuard** دسترسی سریع دارید به:
+
+- **Status:** نمایش وضعیت فعلی (`Active` / `Paused` / `No folder selected`)
+- **Pause Watching / Resume Watching** *(تغییر رنگ آیکون سبز ↔ کهربایی)*
+- **Change Watched Folder...** *(تغییر پوشه و ثبت لیست پایه جدید)*
+- **Open Watched Folder**
+- **Start with Windows / Start at Login**
+- **Open Log File**
+- **Exit**
+
+---
+
+## 🛠️ کامپایل از سورس
+
+نیازمند **Rust 1.85+** (همراه با Visual Studio C++ Build Tools در ویندوز؛ و `libgtk-3-dev libayatana-appindicator3-dev libxdo-dev` در اوبونتو/دبیان).
 
 ```bash
 # اجرای همه تست‌ها
 cargo test --workspace
 
+# بررسی کیفیت کد با Clippy
+cargo clippy --workspace --all-targets -- -D warnings
+
 # بیلد برنامه اصلی
 cargo build --release -p webp-guard
 
-# فقط در ویندوز: ساخت فایل نصاب مستقل (بعد از بیلد release برنامه اصلی)
+# فقط ویندوز: ساخت فایل نصاب مستقل (بعد از بیلد release برنامه اصلی)
 cargo build --release -p webp-guard-setup
 ```
 
 ---
 
-## لایسنس
+<div align="center">
 
-منتشرشده تحت مجوز [MIT](LICENSE).
+منتشرشده تحت **[مجوز MIT](LICENSE)** • ساخته‌شده با ❤️ و زبان Rust
+
+</div>
 
 </div>
