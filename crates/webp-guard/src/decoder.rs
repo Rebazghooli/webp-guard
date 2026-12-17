@@ -9,14 +9,18 @@ use std::path::Path;
 use tiff::decoder::{Decoder as TiffFileDecoder, DecodingResult};
 use tiff::tags::Tag as TiffTag;
 use tiff::ColorType as TiffColorType;
+#[cfg(windows)]
 use windows::core::{PROPVARIANT, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+#[cfg(windows)]
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatIco, GUID_ContainerFormatTiff,
     GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory,
     IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnLoad,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -173,8 +177,15 @@ fn decode_via_wic_decoded(
         );
     }
 
-    let _com = ComGuard::init_multithreaded()?;
-    decode_via_wic_in_apartment(path, file_bytes)
+    #[cfg(windows)]
+    {
+        let _com = ComGuard::init_multithreaded()?;
+        decode_via_wic_in_apartment(path, file_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        decode_via_unix_fallback(path)
+    }
 }
 
 fn ensure_not_webp(path: &Path, bytes: Option<&[u8]>) -> anyhow::Result<()> {
@@ -884,6 +895,71 @@ fn rgba_buffer_to_static_frame(width: u32, height: u32, rgba: Vec<u8>) -> Static
     }
 }
 
+#[cfg(not(windows))]
+fn decode_via_unix_fallback(path: &Path) -> anyhow::Result<DecodedImage> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id();
+        let tmp_png = std::env::temp_dir().join(format!("webpguard-sips-{pid}.png"));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp_png.clone());
+
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(path)
+            .arg("--out")
+            .arg(&tmp_png)
+            .status()
+            .with_context(|| format!("failed to launch sips for {}", path.display()))?;
+        anyhow::ensure!(status.success(), "sips failed for {}", path.display());
+        let img = ImageReader::open(&tmp_png)
+            .with_context(|| format!("failed to open sips PNG {}", tmp_png.display()))?
+            .decode()
+            .with_context(|| format!("failed to decode sips PNG {}", tmp_png.display()))?;
+        return Ok(DecodedImage::Static(dynamic_to_static_frame(img)));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let is_heif = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"));
+        if is_heif {
+            let pid = std::process::id();
+            let tmp_png = std::env::temp_dir().join(format!("webpguard-heif-{pid}.png"));
+            struct Cleanup(std::path::PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(tmp_png.clone());
+
+            if let Ok(status) = std::process::Command::new("heif-convert")
+                .arg(path)
+                .arg(&tmp_png)
+                .status()
+            {
+                if status.success() && tmp_png.is_file() {
+                    let img = ImageReader::open(&tmp_png)?.decode()?;
+                    return Ok(DecodedImage::Static(dynamic_to_static_frame(img)));
+                }
+            }
+        }
+        anyhow::bail!(
+            "unsupported image format (no fallback decoder for {})",
+            path.display()
+        )
+    }
+}
+
+#[cfg(windows)]
 struct ComGuard {
     should_uninitialize: bool,
 }
@@ -907,6 +983,7 @@ impl ComGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninitialize {
@@ -916,10 +993,12 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn read_wic_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     // SAFETY: `frame` is a valid WIC bitmap frame COM pointer.
     let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
@@ -947,6 +1026,7 @@ fn read_wic_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     1
 }
 
+#[cfg(windows)]
 fn decode_wic_frame(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
@@ -1004,6 +1084,7 @@ fn decode_wic_frame(
     }
 }
 
+#[cfg(windows)]
 fn decode_via_wic_in_apartment(path: &Path, header: &[u8]) -> anyhow::Result<DecodedImage> {
     // SAFETY: COM is initialized on this thread by `ComGuard`.
     let factory: IWICImagingFactory =
@@ -1361,9 +1442,12 @@ mod tests {
             other => panic!("expected Static, got {other:?}"),
         }
 
-        let wic_frame = decode_via_wic(&path).unwrap();
-        assert_eq!(wic_frame.width, 10);
-        assert_eq!(wic_frame.height, 20);
+        #[cfg(windows)]
+        {
+            let wic_frame = decode_via_wic(&path).unwrap();
+            assert_eq!(wic_frame.width, 10);
+            assert_eq!(wic_frame.height, 20);
+        }
     }
 
     #[test]
@@ -1494,6 +1578,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_wic_fallback_decodes_valid_bmp_directly() {
         let dir = TempDir::new().unwrap();
@@ -1528,6 +1613,7 @@ mod tests {
         assert!(decode_via_wic(&misnamed).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_wic_preserves_alpha_channel() {
         let dir = TempDir::new().unwrap();
@@ -1927,6 +2013,7 @@ mod tests {
         out
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_wic_fallback_decodes_all_pages_of_multipage_palette_tiff() {
         let dir = TempDir::new().unwrap();
@@ -2014,6 +2101,7 @@ mod tests {
             decode_via_wic(&gif_path).is_err(),
             "WIC must refuse multi-frame GIF instead of dropping frames 1..N"
         );
+        #[cfg(windows)]
         {
             let _com = ComGuard::init_multithreaded().unwrap();
             let err = decode_via_wic_in_apartment(&gif_path, &gif_bytes).unwrap_err();
@@ -2062,6 +2150,7 @@ mod tests {
         assert!(decode_image_file(&broken_gif_path).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_wic_decodes_multiframe_ico_largest_frame() {
         let dir = TempDir::new().unwrap();

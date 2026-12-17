@@ -49,6 +49,7 @@ impl AppPaths {
         }
     }
 
+    #[cfg(windows)]
     pub fn resolve() -> anyhow::Result<Self> {
         let app_data = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
@@ -69,6 +70,55 @@ impl AppPaths {
             &local_app_data,
             &start_menu_programs,
         ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn resolve() -> anyhow::Result<Self> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .context("HOME environment variable is not set")?;
+        let app_support = home.join("Library").join("Application Support");
+        let logs_base = home.join("Library").join("Logs");
+        let install_dir = home.join("Applications").join("WebPGuard.app").join("Contents").join("MacOS");
+
+        Ok(Self {
+            config_file: app_support.join(crate::APP_NAME).join("config.json"),
+            log_file: logs_base.join(crate::APP_NAME).join("webp-guard.log"),
+            install_exe: install_dir.join("WebPGuard"),
+            install_dir,
+            start_menu_shortcut: home
+                .join("Library")
+                .join("LaunchAgents")
+                .join("com.webpguard.app.plist"),
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn resolve() -> anyhow::Result<Self> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .context("HOME environment variable is not set")?;
+        let config_base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let data_base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        let install_dir = home.join(".local").join("bin");
+
+        Ok(Self {
+            config_file: config_base.join("webp-guard").join("config.json"),
+            log_file: data_base.join("webp-guard").join("webp-guard.log"),
+            install_exe: install_dir.join("WebPGuard"),
+            install_dir,
+            start_menu_shortcut: data_base
+                .join("applications")
+                .join("webp-guard.desktop"),
+        })
     }
 }
 

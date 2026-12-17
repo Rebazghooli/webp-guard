@@ -1198,6 +1198,7 @@ mod tests {
         assert!(!has_temp_files(dir.path()));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_post_commit_delete_failure_returns_structured_error() {
         let dir = TempDir::new().unwrap();

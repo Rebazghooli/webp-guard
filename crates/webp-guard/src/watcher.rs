@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +16,11 @@ use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use webp_guard_core::logger::BoundedLogger;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -44,12 +49,14 @@ const IGNORED_EXTENSIONS: &[&str] = &[
 /// across in-folder renames and moves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FileIdKey {
-    VolumeIndex { volume: u32, index: u64 },
+    VolumeIndex { volume: u64, index: u64 },
     Canonical(PathBuf),
 }
 
+#[cfg(windows)]
 struct OwnedHandle(HANDLE);
 
+#[cfg(windows)]
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -61,6 +68,7 @@ impl Drop for OwnedHandle {
     }
 }
 
+#[cfg(windows)]
 fn open_metadata_handle(path: &Path) -> anyhow::Result<OwnedHandle> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
@@ -89,9 +97,10 @@ fn open_metadata_handle(path: &Path) -> anyhow::Result<OwnedHandle> {
     Ok(OwnedHandle(handle))
 }
 
-/// Returns the NTFS/ReFS volume + file index identity for `path`, falling back
-/// to a canonicalized path if the underlying filesystem lacks a unique file index.
+/// Returns the NTFS/ReFS volume + file index identity (or POSIX `dev` + `ino`) for `path`,
+/// falling back to a canonicalized path if unavailable.
 pub fn file_id_for_path(path: &Path) -> anyhow::Result<FileIdKey> {
+    #[cfg(windows)]
     if let Ok(handle) = open_metadata_handle(path) {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `handle.0` is a valid open handle and `info` is an initialized out-struct.
@@ -99,8 +108,19 @@ pub fn file_id_for_path(path: &Path) -> anyhow::Result<FileIdKey> {
         if ok && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0) {
             let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
             return Ok(FileIdKey::VolumeIndex {
-                volume: info.dwVolumeSerialNumber,
+                volume: u64::from(info.dwVolumeSerialNumber),
                 index,
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            return Ok(FileIdKey::VolumeIndex {
+                volume: meta.dev(),
+                index: meta.ino(),
             });
         }
     }
@@ -255,10 +275,24 @@ where
             return WaitOutcome::Aborted;
         }
 
-        match OpenOptions::new().read(true).share_mode(0).open(path) {
+        #[cfg(windows)]
+        let open_res = OpenOptions::new().read(true).share_mode(0).open(path);
+        #[cfg(not(windows))]
+        let open_res = OpenOptions::new().read(true).open(path);
+
+        match open_res {
             Ok(file) => {
                 if let Ok(meta) = file.metadata() {
                     if meta.is_file() && meta.len() > 0 {
+                        #[cfg(not(windows))]
+                        {
+                            let len1 = meta.len();
+                            std::thread::sleep(Duration::from_millis(30));
+                            if std::fs::metadata(path).map(|m| m.len() == len1).unwrap_or(false) {
+                                return WaitOutcome::Ready;
+                            }
+                        }
+                        #[cfg(windows)]
                         return WaitOutcome::Ready;
                     }
                 }
@@ -878,6 +912,7 @@ mod tests {
     use super::*;
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use std::fs::OpenOptions;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::Instant;
     use tempfile::TempDir;
@@ -936,6 +971,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_wait_until_readable_waits_for_exclusive_lock_release_and_times_out() {
         let dir = TempDir::new().expect("temp dir");
@@ -1108,6 +1144,7 @@ mod tests {
         watcher.stop();
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_file_id_survives_rename_and_succeeds_under_exclusive_lock() {
         let dir = TempDir::new().expect("temp dir");
@@ -1254,6 +1291,7 @@ mod tests {
         watcher.stop();
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_stop_interrupts_lock_wait_promptly() {
         let dir = TempDir::new().expect("temp dir");
@@ -1516,6 +1554,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_post_commit_delete_failure_records_baseline_and_prevents_duplicates() {
         let root = TempDir::new().expect("temp root");

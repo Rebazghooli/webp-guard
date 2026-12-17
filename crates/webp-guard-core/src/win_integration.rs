@@ -19,9 +19,10 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    SW_SHOWNORMAL,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +519,29 @@ pub fn show_error(title: &str, message: &str) {
             MB_OK | MB_ICONERROR,
         );
     }
+}
+
+pub fn open_file_default(path: &Path) -> anyhow::Result<()> {
+    let verb_w = to_wide_null("open");
+    let path_w = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `verb_w` and `path_w` are NUL-terminated UTF-16 buffers valid across the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result.0 as isize) <= 32 {
+        std::process::Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("failed to open {} in notepad.exe", path.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

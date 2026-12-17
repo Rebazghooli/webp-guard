@@ -11,14 +11,14 @@ path = "src/main.rs"
 anyhow = "1"
 webp-guard-core = { path = "../webp-guard-core" }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 webp-guard-core = { path = "../webp-guard-core", default-features = false }
 winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
 
-[dev-dependencies.windows]
+[target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
