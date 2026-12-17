@@ -1,9 +1,6 @@
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
 use anyhow::Context;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -12,21 +9,32 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use webp_guard_core::config::{load_config, save_config, AppConfig, AppPaths};
 use webp_guard_core::icon::generate_tray_rgba;
 use webp_guard_core::logger::BoundedLogger;
-use webp_guard_core::win_integration::{
-    is_auto_start_enabled, set_auto_start, show_error, show_info, RegistryTargets, StopSignal,
+use webp_guard_core::platform::{
+    is_auto_start_enabled, open_folder, open_log, set_auto_start, show_error, show_info,
 };
-use webp_guard_core::{APP_NAME, STOP_EVENT_NAME};
-use windows::core::PCWSTR;
+use webp_guard_core::APP_NAME;
+
+#[cfg(windows)]
+use std::sync::mpsc;
+#[cfg(windows)]
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use webp_guard_core::win_integration::StopSignal;
+#[cfg(windows)]
+use webp_guard_core::STOP_EVENT_NAME;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, PostQuitMessage, PostThreadMessageW,
-    TranslateMessage, MSG, PM_NOREMOVE, SW_SHOWNORMAL, WM_APP, WM_QUIT,
+    TranslateMessage, MSG, PM_NOREMOVE, WM_APP, WM_QUIT,
 };
 
 use crate::watcher::WatcherController;
 
+#[cfg(windows)]
 const WM_APP_MENU_EVENT: u32 = WM_APP + 1;
 const MAX_TOOLTIP_CHARS: usize = 127;
 const MAX_MENU_PATH_CHARS: usize = 64;
@@ -45,11 +53,13 @@ impl Drop for MenuEventHandlerReset {
     }
 }
 
+#[cfg(windows)]
 struct StopMonitorGuard {
     exit_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 impl Drop for StopMonitorGuard {
     fn drop(&mut self) {
         self.exit_flag.store(true, Ordering::Release);
@@ -70,7 +80,6 @@ struct TrayMenuIds {
 
 struct TrayState {
     paths: AppPaths,
-    targets: RegistryTargets,
     config: AppConfig,
     logger: Arc<BoundedLogger>,
     watcher: Option<WatcherController>,
@@ -215,34 +224,6 @@ fn auto_start_target_exe(paths: &AppPaths) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn open_file_with_shell(path: &Path) -> anyhow::Result<()> {
-    let verb_w: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-    let mut path_w: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if path_w.contains(&0) {
-        anyhow::bail!("path contains interior NUL byte: {}", path.display());
-    }
-    path_w.push(0);
-
-    // SAFETY: `verb_w` and `path_w` are NUL-terminated UTF-16 buffers valid across the call.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (result.0 as isize) <= 32 {
-        Command::new("notepad.exe")
-            .arg(path)
-            .spawn()
-            .with_context(|| format!("failed to open log file {}", path.display()))?;
-    }
-    Ok(())
-}
-
 impl TrayState {
     fn refresh_ui(&self) {
         self.status_item.set_text(format_status_text(&self.config));
@@ -349,17 +330,17 @@ impl TrayState {
     fn open_watched_folder(&self) {
         match self.config.watch_folder.as_deref() {
             Some(folder) if folder.is_dir() => {
-                if let Err(err) = Command::new("explorer.exe").arg(folder).spawn() {
+                if let Err(err) = open_folder(folder) {
                     self.logger.log(
                         "WARN",
                         &format!(
-                            "failed to launch Explorer for {}: {err}",
+                            "failed to open file manager for {}: {err:#}",
                             folder.display()
                         ),
                     );
                     show_error(
                         APP_NAME,
-                        &format!("Failed to open folder {}: {err}", folder.display()),
+                        &format!("Failed to open folder {}: {err:#}", folder.display()),
                     );
                 }
             }
@@ -375,15 +356,15 @@ impl TrayState {
     fn toggle_auto_start(&self) {
         let desired = self.auto_start_item.is_checked();
         let target_res = auto_start_target_exe(&self.paths)
-            .and_then(|exe| set_auto_start(&self.targets, &exe, desired));
+            .and_then(|exe| set_auto_start(&exe, desired));
 
         if let Err(err) = target_res {
             self.auto_start_item.set_checked(!desired);
             self.logger
-                .log("ERROR", &format!("failed to toggle Start with Windows: {err:#}"));
+                .log("ERROR", &format!("failed to toggle auto-start: {err:#}"));
             show_error(
                 APP_NAME,
-                &format!("Failed to update Start with Windows setting:\n{err:#}"),
+                &format!("Failed to update auto-start setting:\n{err:#}"),
             );
             return;
         }
@@ -391,9 +372,9 @@ impl TrayState {
         self.logger.log(
             "INFO",
             if desired {
-                "Start with Windows enabled"
+                "Auto-start enabled"
             } else {
-                "Start with Windows disabled"
+                "Auto-start disabled"
             },
         );
     }
@@ -402,7 +383,7 @@ impl TrayState {
         if !self.paths.log_file.exists() {
             self.logger.log("INFO", "WebPGuard log initialized");
         }
-        if let Err(err) = open_file_with_shell(&self.paths.log_file) {
+        if let Err(err) = open_log(&self.paths.log_file) {
             self.logger
                 .log("WARN", &format!("failed to open log file: {err:#}"));
             show_error(
@@ -437,6 +418,7 @@ impl TrayState {
     }
 }
 
+#[cfg(windows)]
 fn drain_menu_events(rx: &mpsc::Receiver<MenuEvent>, state: &mut TrayState) -> LoopControl {
     while let Ok(event) = rx.try_recv() {
         if state.handle_event(&event) == LoopControl::Exit {
@@ -446,7 +428,129 @@ fn drain_menu_events(rx: &mpsc::Receiver<MenuEvent>, state: &mut TrayState) -> L
     LoopControl::Continue
 }
 
+fn auto_start_menu_label() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Start with Windows"
+    }
+    #[cfg(not(windows))]
+    {
+        "Start at Login"
+    }
+}
+
+fn build_tray_state(
+    paths: AppPaths,
+    config: AppConfig,
+    logger: Arc<BoundedLogger>,
+) -> anyhow::Result<TrayState> {
+    let auto_start_enabled = match is_auto_start_enabled() {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            logger.log(
+                "WARN",
+                &format!("failed to query auto-start state: {err:#}"),
+            );
+            false
+        }
+    };
+
+    let status_item = MenuItem::new(format_status_text(&config), false, None);
+    let pause_item = MenuItem::new(format_pause_label(config.paused), true, None);
+    let change_folder_item = MenuItem::new("Change Watched Folder...", true, None);
+    let open_folder_item = MenuItem::new("Open Watched Folder", true, None);
+    let auto_start_item =
+        CheckMenuItem::new(auto_start_menu_label(), true, auto_start_enabled, None);
+    let open_log_item = MenuItem::new("Open Log File", true, None);
+    let exit_item = MenuItem::new("Exit", true, None);
+
+    let ids = TrayMenuIds {
+        pause_resume: pause_item.id().clone(),
+        change_folder: change_folder_item.id().clone(),
+        open_folder: open_folder_item.id().clone(),
+        start_with_windows: auto_start_item.id().clone(),
+        open_log: open_log_item.id().clone(),
+        exit: exit_item.id().clone(),
+    };
+
+    let menu = Menu::with_items(&[
+        &status_item,
+        &PredefinedMenuItem::separator(),
+        &pause_item,
+        &change_folder_item,
+        &open_folder_item,
+        &PredefinedMenuItem::separator(),
+        &auto_start_item,
+        &open_log_item,
+        &PredefinedMenuItem::separator(),
+        &exit_item,
+    ])
+    .context("failed to build tray context menu")?;
+
+    let initial_icon = build_tray_icon_graphic(config.paused)?;
+    let tray_icon = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(format_tooltip(&config))
+        .with_icon(initial_icon)
+        .build()
+        .context("failed to create system tray icon")?;
+
+    let watcher = match config.watch_folder.as_deref() {
+        Some(folder) if folder.is_dir() => {
+            match WatcherController::start(
+                folder.to_path_buf(),
+                config.webp_quality,
+                config.recursive,
+                config.paused,
+                Arc::clone(&logger),
+            ) {
+                Ok(controller) => {
+                    logger.log(
+                        "INFO",
+                        &format!(
+                            "watching {} (paused={}, recursive={}, quality={})",
+                            folder.display(),
+                            config.paused,
+                            config.recursive,
+                            config.webp_quality
+                        ),
+                    );
+                    Some(controller)
+                }
+                Err(err) => {
+                    logger.log(
+                        "ERROR",
+                        &format!("failed to start watcher for {}: {err:#}", folder.display()),
+                    );
+                    show_error(
+                        APP_NAME,
+                        &format!(
+                            "Failed to start watching {}:\n{err:#}",
+                            folder.display()
+                        ),
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    Ok(TrayState {
+        paths,
+        config,
+        logger,
+        watcher,
+        tray_icon,
+        status_item,
+        pause_item,
+        auto_start_item,
+        ids,
+    })
+}
+
 /// Runs the Windows System Tray UI, watcher lifecycle, and Win32 message loop.
+#[cfg(windows)]
 pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Result<()> {
     let mut config = match load_config(&paths.config_file) {
         Ok(cfg) => cfg,
@@ -527,116 +631,12 @@ pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Resu
         return Ok(());
     }
 
-    let targets = RegistryTargets::production();
-    let auto_start_enabled = match is_auto_start_enabled(&targets) {
-        Ok(enabled) => enabled,
-        Err(err) => {
-            logger.log(
-                "WARN",
-                &format!("failed to query Start with Windows state: {err:#}"),
-            );
-            false
-        }
-    };
-
     if stop_signaled.load(Ordering::Acquire) {
         stop_monitor_exit.store(true, Ordering::Release);
         return Ok(());
     }
 
-    let status_item = MenuItem::new(format_status_text(&config), false, None);
-    let pause_item = MenuItem::new(format_pause_label(config.paused), true, None);
-    let change_folder_item = MenuItem::new("Change Watched Folder...", true, None);
-    let open_folder_item = MenuItem::new("Open Watched Folder", true, None);
-    let auto_start_item =
-        CheckMenuItem::new("Start with Windows", true, auto_start_enabled, None);
-    let open_log_item = MenuItem::new("Open Log File", true, None);
-    let exit_item = MenuItem::new("Exit", true, None);
-
-    let ids = TrayMenuIds {
-        pause_resume: pause_item.id().clone(),
-        change_folder: change_folder_item.id().clone(),
-        open_folder: open_folder_item.id().clone(),
-        start_with_windows: auto_start_item.id().clone(),
-        open_log: open_log_item.id().clone(),
-        exit: exit_item.id().clone(),
-    };
-
-    let menu = Menu::with_items(&[
-        &status_item,
-        &PredefinedMenuItem::separator(),
-        &pause_item,
-        &change_folder_item,
-        &open_folder_item,
-        &PredefinedMenuItem::separator(),
-        &auto_start_item,
-        &open_log_item,
-        &PredefinedMenuItem::separator(),
-        &exit_item,
-    ])
-    .context("failed to build tray context menu")?;
-
-    let initial_icon = build_tray_icon_graphic(config.paused)?;
-    let tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip(format_tooltip(&config))
-        .with_icon(initial_icon)
-        .build()
-        .context("failed to create Windows tray icon")?;
-
-    let watcher = match config.watch_folder.as_deref() {
-        Some(folder) if folder.is_dir() => {
-            match WatcherController::start(
-                folder.to_path_buf(),
-                config.webp_quality,
-                config.recursive,
-                config.paused,
-                Arc::clone(&logger),
-            ) {
-                Ok(controller) => {
-                    logger.log(
-                        "INFO",
-                        &format!(
-                            "watching {} (paused={}, recursive={}, quality={})",
-                            folder.display(),
-                            config.paused,
-                            config.recursive,
-                            config.webp_quality
-                        ),
-                    );
-                    Some(controller)
-                }
-                Err(err) => {
-                    logger.log(
-                        "ERROR",
-                        &format!("failed to start watcher for {}: {err:#}", folder.display()),
-                    );
-                    show_error(
-                        APP_NAME,
-                        &format!(
-                            "Failed to start watching {}:\n{err:#}",
-                            folder.display()
-                        ),
-                    );
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-
-    let mut state = TrayState {
-        paths,
-        targets,
-        config,
-        logger,
-        watcher,
-        tray_icon,
-        status_item,
-        pause_item,
-        auto_start_item,
-        ids,
-    };
+    let mut state = build_tray_state(paths, config, logger)?;
 
     loop {
         if stop_signaled.load(Ordering::Acquire) {
@@ -680,6 +680,72 @@ pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Resu
     state.logger.log("INFO", "WebPGuard tray exiting");
 
     Ok(())
+}
+
+/// Runs the macOS / Linux System Tray UI and `tao` event loop.
+#[cfg(not(windows))]
+pub fn run_tray_app(paths: AppPaths, logger: Arc<BoundedLogger>) -> anyhow::Result<()> {
+    use tao::event::Event;
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    #[cfg(target_os = "macos")]
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+
+    #[cfg(target_os = "linux")]
+    gtk::init().context("failed to initialize GTK for Linux tray icon")?;
+
+    let mut config = match load_config(&paths.config_file) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            logger.log(
+                "WARN",
+                &format!("failed to load config, falling back to defaults: {err:#}"),
+            );
+            AppConfig::default()
+        }
+    };
+
+    let never_stopped = AtomicBool::new(false);
+    let _ = resolve_initial_watch_folder(
+        &mut config,
+        &paths.config_file,
+        &logger,
+        &never_stopped,
+        pick_watch_folder,
+    );
+
+    #[cfg(target_os = "macos")]
+    let mut event_loop = EventLoopBuilder::<MenuEvent>::with_user_event().build();
+    #[cfg(not(target_os = "macos"))]
+    let event_loop = EventLoopBuilder::<MenuEvent>::with_user_event().build();
+
+    #[cfg(target_os = "macos")]
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+
+    let proxy = event_loop.create_proxy();
+    let _handler_reset = MenuEventHandlerReset;
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let _ = proxy.send_event(event);
+    }));
+
+    let mut state = Some(build_tray_state(paths, config, logger)?);
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        if let Event::UserEvent(menu_event) = event {
+            if let Some(ref mut s) = state {
+                if s.handle_event(&menu_event) == LoopControl::Exit {
+                    if let Some(mut s) = state.take() {
+                        if let Some(watcher) = s.watcher.take() {
+                            watcher.stop();
+                        }
+                        s.logger.log("INFO", "WebPGuard tray exiting");
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

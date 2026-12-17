@@ -1,22 +1,23 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::sync::Arc;
 
 use webp_guard_core::config::AppPaths;
 use webp_guard_core::logger::BoundedLogger;
-use webp_guard_core::win_integration::{
-    confirm_yes_no, show_error, show_info, RegistryTargets, SingleInstanceGuard,
-};
-use webp_guard_core::{APP_NAME, MUTEX_NAME};
+use webp_guard_core::platform::{show_error, show_info, InstanceGuard};
+use webp_guard_core::APP_NAME;
 
 mod decoder;
 mod encoder;
 mod tray;
+#[cfg(windows)]
 mod uninstall;
 mod watcher;
 
 fn main() {
+    #[cfg(windows)]
     if std::env::args_os().any(|arg| arg == "--uninstall") {
+        use webp_guard_core::win_integration::{confirm_yes_no, RegistryTargets};
         let paths = match AppPaths::resolve() {
             Ok(paths) => paths,
             Err(err) => {
@@ -56,7 +57,7 @@ fn main() {
         }
     };
 
-    let _instance_guard = match SingleInstanceGuard::acquire(MUTEX_NAME) {
+    let _instance_guard = match InstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             show_info(
