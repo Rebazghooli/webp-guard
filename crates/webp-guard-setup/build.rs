@@ -68,6 +68,12 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    embed_windows_icon(&out_dir);
+}
+
+#[cfg(windows)]
+fn embed_windows_icon(out_dir: &std::path::Path) {
     let ico_path = out_dir.join("app.ico");
     let ico_bytes = webp_guard_core::icon::generate_app_ico_bytes();
     std::fs::write(&ico_path, ico_bytes).expect("failed to write generated app.ico");
