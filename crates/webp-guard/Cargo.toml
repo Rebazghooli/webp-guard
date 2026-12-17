@@ -41,10 +41,8 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[build-dependencies]
-webp-guard-core = { path = "../webp-guard-core", default-features = false }
-
 [target.'cfg(windows)'.build-dependencies]
+webp-guard-core = { path = "../webp-guard-core", default-features = false }
 winresource = "0.1"
 
 [dev-dependencies]

@@ -964,6 +964,7 @@ struct ComGuard {
     should_uninitialize: bool,
 }
 
+#[cfg(windows)]
 impl ComGuard {
     fn init_multithreaded() -> anyhow::Result<Self> {
         // SAFETY: Initializes COM MTA for this thread; handles pre-initialized STA/MTA cleanly.

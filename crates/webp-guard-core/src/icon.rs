@@ -114,7 +114,7 @@ pub fn generate_app_ico_bytes() -> Vec<u8> {
     let h = height as usize;
 
     let xor_bytes = w * h * 4;
-    let and_row_bytes = ((w + 31) / 32) * 4;
+    let and_row_bytes = w.div_ceil(32) * 4;
     let and_bytes = and_row_bytes * h;
     let dib_header_bytes = 40u32;
     let image_size = dib_header_bytes + xor_bytes as u32 + and_bytes as u32;
