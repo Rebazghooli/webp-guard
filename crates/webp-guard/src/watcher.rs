@@ -572,6 +572,13 @@ impl WorkerState {
     }
 
     fn process_path(&self, path: &Path) {
+        self.process_path_with(path, convert_and_replace_file);
+    }
+
+    fn process_path_with<F>(&self, path: &Path, converter: F)
+    where
+        F: FnOnce(&Path, f32) -> anyhow::Result<crate::encoder::ConversionOutcome>,
+    {
         if self.paused.load(Ordering::Acquire) || self.stop_requested.load(Ordering::Acquire) {
             return;
         }
@@ -617,7 +624,7 @@ impl WorkerState {
             return;
         }
 
-        match convert_and_replace_file(path, self.quality) {
+        match converter(path, self.quality) {
             Ok(outcome) => {
                 let outs: Vec<String> = outcome
                     .outputs
@@ -1554,67 +1561,61 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn test_post_commit_delete_failure_records_baseline_and_prevents_duplicates() {
         let root = TempDir::new().expect("temp root");
         let watch_dir = root.path().join("watched");
-        let staging_dir = root.path().join("staging");
         std::fs::create_dir_all(&watch_dir).unwrap();
-        std::fs::create_dir_all(&staging_dir).unwrap();
 
         let log_path = root.path().join("watcher-test.log");
         let logger = Arc::new(BoundedLogger::new(log_path.clone(), 64 * 1024));
-        let watcher = WatcherController::start(
-            watch_dir.clone(),
-            webp_guard_core::DEFAULT_WEBP_QUALITY,
-            true,
-            false,
+        let (tx, _rx) = mpsc::channel();
+        let state = WorkerState {
+            folder: watch_dir.clone(),
+            quality: webp_guard_core::DEFAULT_WEBP_QUALITY,
+            recursive: true,
+            watch_gen: 1,
+            watcher: None,
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            folder_epoch: Arc::new(AtomicU64::new(0)),
+            baseline: Arc::new(Mutex::new(BaselineIndex::default())),
             logger,
-        )
-        .expect("start watcher");
-
-        // Stage a read-only PNG outside and move it in so Windows remove_file fails after commit.
-        let staged_ro = staging_dir.join("ro.png");
-        write_test_png(&staged_ro);
-        let mut perms = std::fs::metadata(&staged_ro).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&staged_ro, perms).unwrap();
+            pending_debounce: HashMap::new(),
+            deferred_controls: VecDeque::new(),
+            tx,
+        };
 
         let watched_ro = watch_dir.join("ro.png");
-        std::fs::rename(&staged_ro, &watched_ro).expect("move readonly png into watched");
+        write_test_png(&watched_ro);
+        let committed_webp = watch_dir.join("ro.webp");
 
-        assert!(
-            wait_for(Duration::from_secs(5), || {
-                watch_dir.join("ro.webp").exists()
-                    && std::fs::read_to_string(&log_path)
-                        .map(|s| s.contains("ro.webp") && s.contains("WARN"))
-                        .unwrap_or(false)
-            }),
-            "expected ro.webp to be committed and post-commit delete failure logged"
-        );
-        assert!(watched_ro.exists(), "read-only source should still exist");
+        state.process_path_with(&watched_ro, |_, _| {
+            std::fs::write(&committed_webp, b"RIFF\x08\x00\x00\x00WEBPVP8 ").unwrap();
+            Err(anyhow::Error::new(PostCommitDeleteError {
+                outputs: vec![committed_webp.clone()],
+                source_error: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected delete failure",
+                ),
+            }))
+        });
 
-        // Clear readonly and rename/touch ro.png; baseline recording must prevent duplicate outputs.
-        let mut rw_perms = std::fs::metadata(&watched_ro).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        rw_perms.set_readonly(false);
-        std::fs::set_permissions(&watched_ro, rw_perms).unwrap();
+        assert!(committed_webp.exists());
+        assert!(watched_ro.exists(), "source should still exist");
+        let log_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_contents.contains("ro.webp") && log_contents.contains("WARN"));
 
+        // Renaming the undeleted source must stay ignored because its FileId was recorded in baseline.
         let ro_renamed = watch_dir.join("ro_again.png");
         std::fs::rename(&watched_ro, &ro_renamed).expect("rename remaining source");
-        std::thread::sleep(Duration::from_millis(900));
-
-        assert!(
-            ro_renamed.exists(),
-            "source recorded after PostCommitDeleteError must stay ignored"
-        );
-        assert!(
-            !watch_dir.join("ro_1.webp").exists() && !watch_dir.join("ro_again.webp").exists(),
-            "must not create duplicate WebP outputs for post-commit undeleted source"
-        );
-
-        watcher.stop();
+        let mut called_second_time = false;
+        state.process_path_with(&ro_renamed, |_, _| {
+            called_second_time = true;
+            unreachable!("baseline-recorded file must not be re-converted")
+        });
+        assert!(!called_second_time);
+        assert!(ro_renamed.exists());
     }
 
     #[test]

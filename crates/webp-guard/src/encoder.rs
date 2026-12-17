@@ -683,6 +683,17 @@ fn write_and_commit_outputs_with_token(
 /// Decodes `source`, encodes WebP output(s) at `quality`, writes and verifies them atomically,
 /// and permanently deletes `source` only after every output `.webp` is verified on disk.
 pub fn convert_and_replace_file(source: &Path, quality: f32) -> anyhow::Result<ConversionOutcome> {
+    convert_and_replace_file_with(source, quality, |p| std::fs::remove_file(p))
+}
+
+fn convert_and_replace_file_with<F>(
+    source: &Path,
+    quality: f32,
+    remove_fn: F,
+) -> anyhow::Result<ConversionOutcome>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     if source
         .extension()
         .and_then(|ext| ext.to_str())
@@ -733,7 +744,7 @@ pub fn convert_and_replace_file(source: &Path, quality: f32) -> anyhow::Result<C
     let outputs = write_and_commit_outputs(parent_dir, stem, &target_paths, &buffers)?;
     let output_bytes = buffers.iter().map(|b| b.len() as u64).sum();
 
-    if let Err(source_error) = std::fs::remove_file(source) {
+    if let Err(source_error) = remove_fn(source) {
         return Err(anyhow::Error::new(PostCommitDeleteError {
             outputs,
             source_error,
@@ -1198,7 +1209,6 @@ mod tests {
         assert!(!has_temp_files(dir.path()));
     }
 
-    #[cfg(windows)]
     #[test]
     fn test_post_commit_delete_failure_returns_structured_error() {
         let dir = TempDir::new().unwrap();
@@ -1208,18 +1218,12 @@ mod tests {
             .save_with_format(&src, ImageFormat::Png)
             .unwrap();
 
-        let mut perms = std::fs::metadata(&src).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&src, perms).unwrap();
-
-        let err = convert_and_replace_file(&src, webp_guard_core::DEFAULT_WEBP_QUALITY)
-            .expect_err("read-only source cannot be deleted on Windows");
-
-        // Ensure cleanup succeeds when TempDir drops.
-        let mut rw = std::fs::metadata(&src).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        rw.set_readonly(false);
-        std::fs::set_permissions(&src, rw).unwrap();
+        let err = convert_and_replace_file_with(
+            &src,
+            webp_guard_core::DEFAULT_WEBP_QUALITY,
+            |_| Err(std::io::Error::new(ErrorKind::PermissionDenied, "injected delete failure")),
+        )
+        .expect_err("injected delete failure must return PostCommitDeleteError");
 
         let post_err = err
             .downcast_ref::<PostCommitDeleteError>()
@@ -1227,6 +1231,7 @@ mod tests {
         let expected_out = dir.path().join("readonly_src.webp");
         assert_eq!(post_err.outputs, vec![expected_out.clone()]);
         assert!(expected_out.exists(), "committed WebP output must exist");
+        assert!(src.exists(), "source must still exist when delete failed");
         assert_eq!(
             post_err.source_error.kind(),
             std::io::ErrorKind::PermissionDenied
