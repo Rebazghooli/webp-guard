@@ -43,7 +43,7 @@ The user maintains a local folder on Windows where product images for an e-comme
 - **Tools NOT installed on machine:** `cmake`, `nasm`, `Inno Setup`, `WiX`, `NSIS`.
   - All Rust crate dependencies must build purely with `cargo` + MSVC (`cc` crate is fine; crates requiring `cmake` or `nasm` such as `libheif-rs` or `dav1d` are avoided).
   - Packaging is handled natively in Rust via `WebPGuardSetup.exe`.
-- **Target project location:** Workspace created under `C:\Users\kurdan\.gemini\antigravity\scratch\webp-guard`.
+- **Target project location:** Self-contained Cargo workspace (`webp-guard`).
 
 ---
 
